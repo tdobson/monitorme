@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""monitorme - tiny multi-host resource monitor over SSH.
+
+Usage: monitorme [-i SECONDS] HOST [HOST ...]
+
+One persistent ssh session per host runs a small sh loop that dumps /proc
+every N seconds; all maths happens locally. Nothing to install remotely.
+Keys: q quit.
+"""
+import argparse
+import curses
+import socket
+import subprocess
+import threading
+import time
+
+# Each round: we send the previous top pids on stdin, it replies with their
+# full command lines plus a /proc + hwmon dump. Only builtins, grep, cat, ps.
+REMOTE = (
+    "while read pids; do echo @@A; ps -ww -o pid=,args= -p \"$pids\" 2>/dev/null;"
+    " echo @@C; grep ^cpu /proc/stat; echo @@M; cat /proc/meminfo;"
+    " echo @@L; cat /proc/loadavg /proc/uptime; echo @@P;"
+    " cat /proc/[0-9]*/stat 2>/dev/null; echo @@N;"
+    " for d in /sys/class/hwmon/hwmon*; do read n < $d/name && echo $d $n; done 2>/dev/null; echo @@T;"
+    " for f in /sys/class/hwmon/hwmon*/temp*_input; do read t < $f && echo $f $t; done 2>/dev/null;"
+    " echo @@E; sleep {interval}; done"
+)
+TOP_N = 5
+CPU_SENSORS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "acpitz")
+
+
+class Host:
+    def __init__(self, name, interval):
+        self.name = name
+        self.interval = interval
+        self.status = "connecting"  # connecting | up | down
+        self.error = ""
+        self.last = 0.0  # time of last sample
+        self.beat = 0  # increments per sample
+        self.data = None  # latest computed snapshot
+        self._prev_cpu = None
+        self._prev_procs = {}
+        self.proc = None
+
+    def command(self):
+        script = REMOTE.format(interval=self.interval)
+        if self.name in ("localhost", socket.gethostname().split(".")[0]):
+            return ["sh", "-c", script]
+        return [
+            "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+            self.name, "exec sh -c '%s'" % script,
+        ]
+
+    def run(self):
+        while True:
+            self.status = "connecting"
+            self._prev_cpu, self._prev_procs = None, {}
+            try:
+                self.proc = p = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, stdin=subprocess.PIPE,
+                                     text=True, errors="replace")
+                p.stdin.write("1\n")
+                p.stdin.flush()
+                section, block = None, {}
+                for line in p.stdout:
+                    line = line.rstrip("\n")
+                    if line.startswith("@@"):
+                        if line == "@@E":
+                            self.sample(block)
+                            block = {}
+                            pids = ",".join(t[2] for t in self.data["top"]) or "1"
+                            p.stdin.write(pids + "\n")
+                            p.stdin.flush()
+                        else:
+                            section = line
+                            block[section] = []
+                    elif section:
+                        block[section].append(line)
+                p.wait()
+                err = p.stderr.read().strip().splitlines()
+                self.error = err[-1] if err else "connection closed (exit %s)" % p.returncode
+            except Exception as e:  # keep the thread alive no matter what
+                self.error = str(e)
+            self.status = "down"
+            time.sleep(5)
+
+    def sample(self, b):
+        now = time.time()
+        cpus = [l.split() for l in b.get("@@C", [])]
+        tot = [int(x) for x in cpus[0][1:9]]
+        ncpu = max(1, len(cpus) - 1)
+        total, idle = sum(tot), tot[3] + tot[4]
+
+        mem = {}
+        for l in b.get("@@M", []):
+            k, _, v = l.partition(":")
+            mem[k] = int(v.split()[0]) * 1024 if v.split() else 0
+        mt = mem.get("MemTotal", 0)
+        ma = mem.get("MemAvailable", mem.get("MemFree", 0) + mem.get("Cached", 0))
+        st, sf = mem.get("SwapTotal", 0), mem.get("SwapFree", 0)
+
+        la = b["@@L"][0].split()
+        up = float(b["@@L"][1].split()[0])
+
+        procs = {}
+        for l in b.get("@@P", []):
+            try:
+                pid = l[: l.index(" ")]
+                comm = l[l.index("(") + 1 : l.rindex(")")]
+                rest = l[l.rindex(")") + 2 :].split()
+                procs[(pid, rest[19])] = (comm, int(rest[11]) + int(rest[12]))
+            except (ValueError, IndexError):
+                pass
+
+        args = {}
+        for l in b.get("@@A", []):
+            pid, _, cmd = l.strip().partition(" ")
+            argv0, _, rest = cmd.strip().partition(" ")
+            if not argv0.startswith("["):  # keep kernel threads like [irq/165-x]
+                argv0 = argv0.rsplit("/", 1)[-1]
+            args[pid] = (argv0 + " " + rest).strip()
+
+        names = dict(l.split(" ", 1) for l in b.get("@@N", []) if " " in l)
+        temps = []  # (celsius, hwmon name, sensor file)
+        for l in b.get("@@T", []):
+            try:
+                f, v = l.split()
+                c = int(v) / 1000.0
+            except ValueError:
+                continue
+            if 0 < c < 150:  # drop unplugged/bogus sensors
+                temps.append((c, names.get(f.rsplit("/", 1)[0], "?"), f.rsplit("/", 1)[1]))
+        cpu_temp = None
+        for want in CPU_SENSORS:
+            vals = [c for c, n, f in temps if n == want and f == "temp1_input"]
+            if vals:
+                cpu_temp = max(vals)
+                break
+        hottest = max(temps) if temps else None
+
+        cpu_pct, top = None, []
+        if self._prev_cpu:
+            dt, di = total - self._prev_cpu[0], idle - self._prev_cpu[1]
+            if dt > 0:
+                cpu_pct = 100.0 * (dt - di) / dt
+                per_core = dt / ncpu  # jiffies elapsed on one core
+                for key, (comm, t) in procs.items():
+                    if key in self._prev_procs:
+                        d = t - self._prev_procs[key][1]
+                        if d > 0:
+                            top.append((100.0 * d / per_core, args.get(key[0], comm), key[0]))
+                top = sorted(top, reverse=True)[:TOP_N]
+        self._prev_cpu, self._prev_procs = (total, idle), procs
+
+        self.data = dict(cpu=cpu_pct, ncpu=ncpu, mem=(mt - ma, mt), swap=(st - sf, st),
+                         load=la[:3], tasks=len(procs), uptime=up, top=top,
+                         cpu_temp=cpu_temp, hottest=hottest)
+        self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
+
+
+def human(n):
+    for unit in "BKMGT":
+        if n < 1024 or unit == "T":
+            return ("%.1f%s" if unit in "GT" else "%.0f%s") % (n, unit)
+        n /= 1024.0
+
+
+def fmt_uptime(s):
+    d, s = divmod(int(s), 86400)
+    h, s = divmod(s, 3600)
+    return "%dd %02d:%02d" % (d, h, s // 60)
+
+
+def draw(scr, hosts, interval):
+    scr.erase()
+    H, W = scr.getmaxyx()
+    PW, PH = 48, 13  # min panel width, panel height
+    cols = max(1, min(len(hosts), W // PW))
+    pw = W // cols
+    G, Y, R, C = (curses.color_pair(i) for i in (1, 2, 3, 4))
+
+    def put(y, x, s, attr=0):
+        if 0 <= y < H and x < W:
+            try:
+                scr.addnstr(y, x, s, max(0, W - x - 1), attr)
+            except curses.error:
+                pass
+
+    def level(pct):
+        return G if pct < 60 else Y if pct < 85 else R
+
+    def heat(c):
+        return G if c < 70 else Y if c < 85 else R
+
+    def bar(y, x, label, pct, text):
+        w = max(5, pw - 4 - len(label) - 2 - 18)
+        n = int(round(w * min(pct, 100) / 100.0))
+        put(y, x, label, curses.A_BOLD)
+        put(y, x + len(label), "[")
+        put(y, x + len(label) + 1, "|" * n, level(pct))
+        put(y, x + len(label) + 1 + w, "] " + text)
+
+    now = time.time()
+    for i, h in enumerate(hosts):
+        y0, x = (i // cols) * PH, (i % cols) * pw + 1
+        age = now - h.last if h.last else None
+        stale = h.status == "up" and age is not None and age > interval * 2.5 + 2
+        if h.status == "up" and not stale:
+            badge, battr = " UP %s " % "*·"[h.beat % 2], G | curses.A_REVERSE | curses.A_BOLD
+        elif stale:
+            badge, battr = " STALE ", Y | curses.A_REVERSE | curses.A_BOLD
+        elif h.status == "down":
+            badge, battr = " DOWN ", R | curses.A_REVERSE | curses.A_BOLD
+        else:
+            badge, battr = " ... ", Y | curses.A_REVERSE
+        put(y0, x, " %s " % h.name, C | curses.A_REVERSE | curses.A_BOLD)
+        put(y0, x + len(h.name) + 3, badge, battr)
+        if age is not None:
+            put(y0, x + len(h.name) + 4 + len(badge), "%ds ago" % age, R if stale else curses.A_DIM)
+
+        d = h.data
+        if h.status == "down" and h.error:
+            put(y0 + 1, x, h.error[: pw - 2], R)
+        if not d:
+            continue
+        dim = curses.A_DIM if h.status != "up" or stale else 0
+        y = y0 + (2 if h.status == "down" else 1)
+        cpu = d["cpu"]
+        bar(y, x, "CPU", cpu or 0, ("%5.1f%%" % cpu if cpu is not None else "  ...") + " of %d" % d["ncpu"])
+        mu, mt = d["mem"]
+        bar(y + 1, x, "Mem", 100.0 * mu / mt if mt else 0, "%s/%s" % (human(mu), human(mt)))
+        su, st = d["swap"]
+        bar(y + 2, x, "Swp", 100.0 * su / st if st else 0, "%s/%s" % (human(su), human(st)) if st else "none")
+        l1 = float(d["load"][0])
+        load = " ".join(d["load"])
+        put(y + 3, x, "Load", curses.A_BOLD)
+        put(y + 3, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
+        put(y + 3, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
+        put(y + 4, x, "Temp", curses.A_BOLD)
+        tx = x + 5
+        if d["cpu_temp"] is not None:
+            s = "CPU %.0f°C" % d["cpu_temp"]
+            put(y + 4, tx, s, heat(d["cpu_temp"]) | curses.A_BOLD)
+            tx += len(s) + 2
+        if d["hottest"] and (d["cpu_temp"] is None or d["hottest"][0] > d["cpu_temp"]):
+            c, name, _ = d["hottest"]
+            put(y + 4, tx, "hottest %.0f°C %s" % (c, name), heat(c))
+        elif d["cpu_temp"] is None:
+            put(y + 4, tx, "no sensors", curses.A_DIM)
+        for j, (pct, cmd, pid) in enumerate(d["top"]):
+            put(y + 5 + j, x + 1, "%6.1f%%" % pct, level(pct))
+            put(y + 5 + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
+
+    put(H - 1, 0, " monitorme  every %ss  q=quit " % interval, curses.A_REVERSE)
+
+
+def main(scr, hosts, interval):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN), 1):
+        curses.init_pair(i, c, -1)
+    scr.timeout(1000)
+    while True:
+        draw(scr, hosts, interval)
+        scr.refresh()
+        if scr.getch() in (ord("q"), ord("Q"), 27):
+            return
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Tiny multi-host resource monitor over SSH")
+    ap.add_argument("hosts", nargs="+", help="ssh host names (as in ~/.ssh/config)")
+    ap.add_argument("-i", "--interval", type=int, default=5, help="seconds between samples (default 5)")
+    a = ap.parse_args()
+    hosts = [Host(h, a.interval) for h in a.hosts]
+    for h in hosts:
+        threading.Thread(target=h.run, daemon=True).start()
+    try:
+        curses.wrapper(main, hosts, a.interval)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for h in hosts:
+            if h.proc and h.proc.poll() is None:
+                h.proc.kill()
