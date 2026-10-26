@@ -16,17 +16,22 @@ import time
 
 # Each round: we send the previous top pids on stdin, it replies with their
 # full command lines plus a /proc + hwmon dump. Only builtins, grep, cat, ps.
+# @@N lines are "hwmon-name temp1_input temp1_max temp1_crit" in millidegrees.
 REMOTE = (
     "while read pids; do echo @@A; ps -ww -o pid=,args= -p \"$pids\" 2>/dev/null;"
     " echo @@C; grep ^cpu /proc/stat; echo @@M; cat /proc/meminfo;"
     " echo @@L; cat /proc/loadavg /proc/uptime; echo @@P;"
     " cat /proc/[0-9]*/stat 2>/dev/null; echo @@N;"
-    " for d in /sys/class/hwmon/hwmon*; do read n < $d/name && echo $d $n; done 2>/dev/null; echo @@T;"
-    " for f in /sys/class/hwmon/hwmon*/temp*_input; do read t < $f && echo $f $t; done 2>/dev/null;"
+    " for d in /sys/class/hwmon/hwmon*; do n=- i=- m=- c=-; read n < $d/name; read i < $d/temp1_input;"
+    " read m < $d/temp1_max; read c < $d/temp1_crit; echo $n $i $m $c; done 2>/dev/null;"
     " echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
+# CPU package sensors in preference order. Their temp1_crit is the throttle
+# point (Intel TjMax, AMD HTC limit), so headroom to it compares fairly across
+# chips. k10temp/zenpower report Tctl, a control value rather than real degrees.
 CPU_SENSORS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "acpitz")
+TCTL_SENSORS = ("k10temp", "zenpower")
 
 
 class Host:
@@ -69,7 +74,8 @@ class Host:
                         if line == "@@E":
                             self.sample(block)
                             block = {}
-                            pids = ",".join(t[2] for t in self.data["top"]) or "1"
+                            d = self.data
+                            pids = ",".join({t[2] for t in d["top"] + d["ram"]}) or "1"
                             p.stdin.write(pids + "\n")
                             p.stdin.flush()
                         else:
@@ -109,7 +115,7 @@ class Host:
                 pid = l[: l.index(" ")]
                 comm = l[l.index("(") + 1 : l.rindex(")")]
                 rest = l[l.rindex(")") + 2 :].split()
-                procs[(pid, rest[19])] = (comm, int(rest[11]) + int(rest[12]))
+                procs[(pid, rest[19])] = (comm, int(rest[11]) + int(rest[12]), int(rest[21]) * 4096)
             except (ValueError, IndexError):
                 pass
 
@@ -121,23 +127,21 @@ class Host:
                 argv0 = argv0.rsplit("/", 1)[-1]
             args[pid] = (argv0 + " " + rest).strip()
 
-        names = dict(l.split(" ", 1) for l in b.get("@@N", []) if " " in l)
-        temps = []  # (celsius, hwmon name, sensor file)
-        for l in b.get("@@T", []):
-            try:
-                f, v = l.split()
-                c = int(v) / 1000.0
-            except ValueError:
+        sensors = {}  # name -> [(temp, limit)], degrees
+        for l in b.get("@@N", []):
+            f = l.split()
+            if len(f) != 4 or not f[1].lstrip("-").isdigit():
                 continue
-            if 0 < c < 150:  # drop unplugged/bogus sensors
-                temps.append((c, names.get(f.rsplit("/", 1)[0], "?"), f.rsplit("/", 1)[1]))
-        cpu_temp = None
+            t = int(f[1]) / 1000.0
+            lim = next((int(v) / 1000.0 for v in (f[3], f[2]) if v.isdigit() and int(v) > 0), None)
+            if 0 < t < 150:
+                sensors.setdefault(f[0], []).append((t, lim))
+        temp = None  # (temp, throttle limit or None, sensor name)
         for want in CPU_SENSORS:
-            vals = [c for c, n, f in temps if n == want and f == "temp1_input"]
-            if vals:
-                cpu_temp = max(vals)
+            if want in sensors:  # multi-socket: report the one closest to its limit
+                t, lim = min(sensors[want], key=lambda v: (v[1] or 100) - v[0])
+                temp = (t, lim, want)
                 break
-        hottest = max(temps) if temps else None
 
         cpu_pct, top = None, []
         if self._prev_cpu:
@@ -145,17 +149,18 @@ class Host:
             if dt > 0:
                 cpu_pct = 100.0 * (dt - di) / dt
                 per_core = dt / ncpu  # jiffies elapsed on one core
-                for key, (comm, t) in procs.items():
+                for key, (comm, t, _) in procs.items():
                     if key in self._prev_procs:
                         d = t - self._prev_procs[key][1]
                         if d > 0:
                             top.append((100.0 * d / per_core, args.get(key[0], comm), key[0]))
                 top = sorted(top, reverse=True)[:TOP_N]
         self._prev_cpu, self._prev_procs = (total, idle), procs
+        ram = sorted(((rss, args.get(k[0], comm), k[0]) for k, (comm, _, rss) in procs.items()
+                      if k[0] != "1"), reverse=True)[:TOP_N]
 
         self.data = dict(cpu=cpu_pct, ncpu=ncpu, mem=(mt - ma, mt), swap=(st - sf, st),
-                         load=la[:3], tasks=len(procs), uptime=up, top=top,
-                         cpu_temp=cpu_temp, hottest=hottest)
+                         load=la[:3], tasks=len(procs), uptime=up, top=top, ram=ram, temp=temp)
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
 
 
@@ -175,9 +180,11 @@ def fmt_uptime(s):
 def draw(scr, hosts, interval):
     scr.erase()
     H, W = scr.getmaxyx()
-    PW, PH = 48, 13  # min panel width, panel height
+    PW = 48  # min panel width
     cols = max(1, min(len(hosts), W // PW))
     pw = W // cols
+    rows = -(-len(hosts) // cols)
+    PH = max(8, min(18, (H - 1) // rows))  # shrink the top lists to fit the terminal
     G, Y, R, C = (curses.color_pair(i) for i in (1, 2, 3, 4))
 
     def put(y, x, s, attr=0):
@@ -190,8 +197,10 @@ def draw(scr, hosts, interval):
     def level(pct):
         return G if pct < 60 else Y if pct < 85 else R
 
-    def heat(c):
-        return G if c < 70 else Y if c < 85 else R
+    def heat(t, lim):  # by headroom to the throttle point when known
+        if lim:
+            return G if lim - t >= 20 else Y if lim - t >= 10 else R
+        return G if t < 70 else Y if t < 85 else R
 
     def bar(y, x, label, pct, text):
         w = max(5, pw - 4 - len(label) - 2 - 18)
@@ -238,19 +247,23 @@ def draw(scr, hosts, interval):
         put(y + 3, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
         put(y + 3, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
         put(y + 4, x, "Temp", curses.A_BOLD)
-        tx = x + 5
-        if d["cpu_temp"] is not None:
-            s = "CPU %.0f°C" % d["cpu_temp"]
-            put(y + 4, tx, s, heat(d["cpu_temp"]) | curses.A_BOLD)
-            tx += len(s) + 2
-        if d["hottest"] and (d["cpu_temp"] is None or d["hottest"][0] > d["cpu_temp"]):
-            c, name, _ = d["hottest"]
-            put(y + 4, tx, "hottest %.0f°C %s" % (c, name), heat(c))
-        elif d["cpu_temp"] is None:
-            put(y + 4, tx, "no sensors", curses.A_DIM)
-        for j, (pct, cmd, pid) in enumerate(d["top"]):
+        if d["temp"]:
+            t, lim, name = d["temp"]
+            s = ("CPU Tctl %.0f" if name in TCTL_SENSORS else "CPU %.0f°C") % t
+            if name == "acpitz":
+                s = "ACPI %.0f°C" % t
+            put(y + 4, x + 5, s, heat(t, lim) | curses.A_BOLD)
+            if lim:
+                put(y + 4, x + 7 + len(s), "%.0f° below throttle (%.0f)" % (lim - t, lim), heat(t, lim))
+        else:
+            put(y + 4, x + 5, "no sensors", curses.A_DIM)
+        n = max(0, min(TOP_N, (PH - 7 - (y - y0 - 1)) // 2))
+        for j, (pct, cmd, pid) in enumerate(d["top"][:n]):
             put(y + 5 + j, x + 1, "%6.1f%%" % pct, level(pct))
             put(y + 5 + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
+        for j, (rss, cmd, pid) in enumerate(d["ram"][:n]):
+            put(y + 5 + n + j, x + 1, "%7s" % human(rss), level(100.0 * rss / mt * 4 if mt else 0))
+            put(y + 5 + n + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
 
     put(H - 1, 0, " monitorme  every %ss  q=quit " % interval, curses.A_REVERSE)
 
