@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """monitorme - tiny multi-host resource monitor over SSH.
 
-Usage: monitorme [-i SECONDS] HOST [HOST ...]
+Usage: monitorme [-i SECONDS] [HOST ...]   (no hosts: the usual four)
 
 One persistent ssh session per host runs a small sh loop that dumps /proc
 every N seconds; all maths happens locally. Nothing to install remotely.
@@ -27,6 +27,7 @@ REMOTE = (
     " echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
+DEFAULT_HOSTS = ["judithix", "tragicomix", "asterix", "geriatrix"]
 # CPU package sensors in preference order. Their temp1_crit is the throttle
 # point (Intel TjMax, AMD HTC limit), so headroom to it compares fairly across
 # chips. k10temp/zenpower report Tctl, a control value rather than real degrees.
@@ -283,7 +284,8 @@ def main(scr, hosts, interval):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Tiny multi-host resource monitor over SSH")
-    ap.add_argument("hosts", nargs="+", help="ssh host names (as in ~/.ssh/config)")
+    ap.add_argument("hosts", nargs="*", default=DEFAULT_HOSTS,
+                    help="ssh host names (default: %s)" % " ".join(DEFAULT_HOSTS))
     ap.add_argument("-i", "--interval", type=int, default=5, help="seconds between samples (default 5)")
     a = ap.parse_args()
     hosts = [Host(h, a.interval) for h in a.hosts]
