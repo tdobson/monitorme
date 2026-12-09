@@ -17,7 +17,7 @@ import time
 # Each round: we send the previous top pids on stdin, it replies with their
 # full command lines plus a /proc + hwmon dump. Only builtins, grep, cat, ps.
 # @@N lines are "hwmon-name temp1_input temp1_max temp1_crit" in millidegrees.
-# @@I lines are "io|memory some|full avg10=.. ..." (PSI) then pswpin/pswpout page counts.
+# @@I lines are "io|memory some|full avg10=.. ..." (PSI), pswpin/pswpout page counts, procs_blocked.
 REMOTE = (
     "while read pids; do echo @@A; ps -ww -o pid=,args= -p \"$pids\" 2>/dev/null;"
     " echo @@C; grep ^cpu /proc/stat; echo @@M; cat /proc/meminfo;"
@@ -26,7 +26,7 @@ REMOTE = (
     " for d in /sys/class/hwmon/hwmon*; do n=- i=- m=- c=-; read n < $d/name; read i < $d/temp1_input;"
     " read m < $d/temp1_max; read c < $d/temp1_crit; echo $n $i $m $c; done 2>/dev/null;"
     " echo @@I; for f in io memory; do while read l; do echo $f $l; done < /proc/pressure/$f; done 2>/dev/null;"
-    " grep ^pswp /proc/vmstat; echo @@E; sleep {interval}; done"
+    " grep ^pswp /proc/vmstat; grep ^procs_blocked /proc/stat; echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
 # Command-line noise dropped from the process lists so the identifying part fits.
@@ -158,6 +158,8 @@ class Host:
                 psi[(f[0], f[1])] = float(f[2][6:])
             elif len(f) == 2 and f[0] in ("pswpin", "pswpout") and f[1].isdigit():
                 swp = (swp or 0) + int(f[1])
+            elif len(f) == 2 and f[0] == "procs_blocked" and f[1].isdigit():
+                dstate = int(f[1])  # counts threads too, so it matches what load average sees
         swap_rate = None  # bytes/s swapped in+out
         if swp is not None:
             if self._prev_swap and now > self._prev_swap[1]:
