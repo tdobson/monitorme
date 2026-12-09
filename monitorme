@@ -29,6 +29,11 @@ REMOTE = (
     " grep ^pswp /proc/vmstat; echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
+# Command-line noise dropped from the process lists so the identifying part fits.
+NOISE_FLAGS = {"--dangerously-skip-permissions", "--disable-wasm-trap-handler", "--settings", "--agents"}
+NOISE_OPTS = {"--plugin-dir"}  # noise flags that take a value
+# Path components after which the next one names the project, e.g. ~/dev/<project>/...
+PROJECT_DIRS = {"dev", "workspace", "workspaces", "projects", "repos", "data", "www", "srv"}
 DEFAULT_HOSTS = ["judithix", "tragicomix", "asterix", "geriatrix"]
 # CPU package sensors in preference order. Their temp1_crit is the throttle
 # point (Intel TjMax, AMD HTC limit), so headroom to it compares fairly across
@@ -127,10 +132,7 @@ class Host:
         args = {}
         for l in b.get("@@A", []):
             pid, _, cmd = l.strip().partition(" ")
-            argv0, _, rest = cmd.strip().partition(" ")
-            if not argv0.startswith("["):  # keep kernel threads like [irq/165-x]
-                argv0 = argv0.rsplit("/", 1)[-1]
-            args[pid] = (argv0 + " " + rest).strip()
+            args[pid] = short_cmd(cmd.strip())
 
         sensors = {}  # name -> [(temp, limit)], degrees
         for l in b.get("@@N", []):
@@ -184,6 +186,47 @@ class Host:
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
 
 
+def short_path(a):
+    """/workspace/solfit-web/node_modules/x/y.js -> solfit-web/…/y.js; /usr/sbin/z -> z."""
+    parts = [p for p in a.split("/") if p]
+    if not a.startswith("/") or len(parts) < 3:
+        return a
+    if parts[0] in ("usr", "bin", "sbin", "lib", "opt", "etc"):
+        return parts[-1]
+    if "node_modules" in parts and parts.index("node_modules") > 0:
+        i = parts.index("node_modules") - 1
+    else:
+        anchors = [i for i, p in enumerate(parts[:-2]) if p in PROJECT_DIRS]
+        i = anchors[-1] + 1 if anchors else len(parts) - 2
+    return parts[i] + ("/" if i == len(parts) - 2 else "/…/") + parts[-1]
+
+
+def strip_json(cmd):
+    """Drop inline JSON arguments like claude's --settings {...}."""
+    out, depth = [], 0
+    for ch in cmd:
+        depth += ch == "{"
+        if not depth:
+            out.append(ch)
+        depth -= ch == "}" and depth > 0
+    return "".join(out)
+
+
+def short_cmd(cmd):
+    argv = strip_json(cmd).split()
+    if not argv or argv[0].startswith("["):  # kernel threads like [irq/165-x]
+        return cmd
+    out, skip = [argv[0].rsplit("/", 1)[-1]], False
+    for a in argv[1:]:
+        if skip or a in NOISE_OPTS:
+            skip = not skip
+            continue
+        if a in NOISE_FLAGS or (a.startswith("-") and "=" in a and not a.startswith("--type=")):
+            continue  # --flag=value options are rarely what identifies a process
+        out.append(short_path(a))
+    return " ".join(out)
+
+
 def human(n):
     for unit in "BKMGT":
         if n < 1024 or unit == "T":
@@ -204,7 +247,7 @@ def draw(scr, hosts, interval):
     cols = max(1, min(len(hosts), W // PW))
     pw = W // cols
     rows = -(-len(hosts) // cols)
-    PH = max(9, min(19, (H - 1) // rows))  # shrink the top lists to fit the terminal
+    PH = max(9, min(21, (H - 1) // rows))  # shrink the top lists to fit the terminal
     G, Y, R, C = (curses.color_pair(i) for i in (1, 2, 3, 4))
 
     def put(y, x, s, attr=0):
@@ -230,6 +273,34 @@ def draw(scr, hosts, interval):
         put(y, x + len(label) + 1, "|" * n, level(pct))
         put(y, x + len(label) + 1 + w, "] " + text)
 
+    def verdict(d):
+        """Short worst-first list of what is wrong with a host, for scanning many panels."""
+        out, psi, nc = [], d["psi"], d["ncpu"]
+        if d["temp"] and d["temp"][1]:
+            room = d["temp"][1] - d["temp"][0]
+            if room < 20:
+                out.append(("HOT", R) if room < 10 else ("warm", Y))
+        disk = psi.get(("io", "full"), 0) >= 20
+        if disk:
+            out.append(("disk-bound", R))
+        elif psi.get(("io", "some"), 0) >= 40:
+            out.append(("disk-slow", Y))
+        if (d["cpu"] or 0) >= 90:
+            out.append(("CPU maxed", R))
+        per = float(d["load"][0]) / nc
+        if per >= 2 and not disk:  # with disk-bound, high load is just tasks waiting on IO
+            out.append(("load %.0f/core" % per, R if per >= 4 else Y))
+        mu, mt = d["mem"]
+        rw = psi.get(("memory", "some"), 0)
+        if mt and mu >= 0.9 * mt:
+            out.append(("RAM full", R))
+        elif rw >= 10:
+            out.append(("RAM short", R if rw >= 40 else Y))
+        r = d["swap_rate"] or 0
+        if r >= 1048576:
+            out.append(("swapping", R if r >= 10485760 else Y))
+        return out or [("ok", G)]
+
     now = time.time()
     for i, h in enumerate(hosts):
         y0, x = (i // cols) * PH, (i % cols) * pw + 1
@@ -245,10 +316,19 @@ def draw(scr, hosts, interval):
             badge, battr = " ... ", Y | curses.A_REVERSE
         put(y0, x, " %s " % h.name, C | curses.A_REVERSE | curses.A_BOLD)
         put(y0, x + len(h.name) + 3, badge, battr)
+        hx = x + len(h.name) + 4 + len(badge)
         if age is not None:
-            put(y0, x + len(h.name) + 4 + len(badge), "%ds ago" % age, R if stale else curses.A_DIM)
+            ago = "%ds" % age
+            put(y0, hx, ago, R if stale else curses.A_DIM)
+            hx += len(ago) + 2
 
         d = h.data
+        if d and h.status == "up" and not stale:
+            for text, attr in verdict(d):
+                if hx + len(text) > x + pw - 2:
+                    break
+                put(y0, hx, text, attr | curses.A_BOLD)
+                hx += len(text) + 2
         if h.status == "down" and h.error:
             put(y0 + 1, x, h.error[: pw - 2], R)
         if not d:
@@ -300,13 +380,26 @@ def draw(scr, hosts, interval):
                 break
             put(y + 5, cx, text, attr | curses.A_BOLD)
             cx += len(text) + 2
-        n = max(0, min(TOP_N, (PH - 8 - (y - y0 - 1)) // 2))
-        for j, (pct, cmd, pid) in enumerate(d["top"][:n]):
-            put(y + 6 + j, x + 1, "%6.1f%%" % pct, level(pct))
-            put(y + 6 + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
-        for j, (rss, cmd, pid) in enumerate(d["ram"][:n]):
-            put(y + 6 + n + j, x + 1, "%7s" % human(rss), level(100.0 * rss / mt * 4 if mt else 0))
-            put(y + 6 + n + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
+        # Top lists, each under a small heading when there is room for one.
+        avail = PH - 8 - (y - y0 - 1)
+        heads = (avail - 2) // 2 >= 3
+        n = max(0, min(TOP_N, (avail - 2 * heads) // 2))
+        ly = y + 6
+        lists = (("CPU  (100% = one core)", d["top"]), ("RAM  (resident)", d["ram"]))
+        for k, (title, rows_) in enumerate(lists):
+            if heads:
+                put(ly, x + 1, title, C | curses.A_DIM)
+                ly += 1
+            for pct_or_rss, cmd, pid in rows_[:n]:
+                if k == 0:
+                    quiet = pct_or_rss < 1
+                    put(ly, x + 1, "%6.1f%%" % pct_or_rss, curses.A_DIM if quiet else level(pct_or_rss))
+                else:
+                    quiet = mt and pct_or_rss < 0.01 * mt
+                    put(ly, x + 1, "%7s" % human(pct_or_rss), C | (curses.A_DIM if quiet else curses.A_BOLD))
+                put(ly, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], curses.A_DIM if quiet else dim)
+                ly += 1
+            ly += n - len(rows_[:n])  # keep the RAM list aligned across panels
 
     put(H - 1, 0, " monitorme  every %ss  q=quit  IO: some/full = %% of last 10s some/all tasks waited on disk,"
         " D = procs stuck waiting, ramwait = waiting for memory " % interval, curses.A_REVERSE)
