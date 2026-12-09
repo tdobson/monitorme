@@ -17,6 +17,7 @@ import time
 # Each round: we send the previous top pids on stdin, it replies with their
 # full command lines plus a /proc + hwmon dump. Only builtins, grep, cat, ps.
 # @@N lines are "hwmon-name temp1_input temp1_max temp1_crit" in millidegrees.
+# @@I lines are "io|memory some|full avg10=.. ..." (PSI) then pswpin/pswpout page counts.
 REMOTE = (
     "while read pids; do echo @@A; ps -ww -o pid=,args= -p \"$pids\" 2>/dev/null;"
     " echo @@C; grep ^cpu /proc/stat; echo @@M; cat /proc/meminfo;"
@@ -24,7 +25,8 @@ REMOTE = (
     " cat /proc/[0-9]*/stat 2>/dev/null; echo @@N;"
     " for d in /sys/class/hwmon/hwmon*; do n=- i=- m=- c=-; read n < $d/name; read i < $d/temp1_input;"
     " read m < $d/temp1_max; read c < $d/temp1_crit; echo $n $i $m $c; done 2>/dev/null;"
-    " echo @@E; sleep {interval}; done"
+    " echo @@I; for f in io memory; do while read l; do echo $f $l; done < /proc/pressure/$f; done 2>/dev/null;"
+    " grep ^pswp /proc/vmstat; echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
 DEFAULT_HOSTS = ["judithix", "tragicomix", "asterix", "geriatrix"]
@@ -46,6 +48,7 @@ class Host:
         self.data = None  # latest computed snapshot
         self._prev_cpu = None
         self._prev_procs = {}
+        self._prev_swap = None  # (pages swapped in+out, time)
         self.proc = None
 
     def command(self):
@@ -61,7 +64,7 @@ class Host:
     def run(self):
         while True:
             self.status = "connecting"
-            self._prev_cpu, self._prev_procs = None, {}
+            self._prev_cpu, self._prev_procs, self._prev_swap = None, {}, None
             try:
                 self.proc = p = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, stdin=subprocess.PIPE,
@@ -110,13 +113,14 @@ class Host:
         la = b["@@L"][0].split()
         up = float(b["@@L"][1].split()[0])
 
-        procs = {}
+        procs, dstate = {}, 0
         for l in b.get("@@P", []):
             try:
                 pid = l[: l.index(" ")]
                 comm = l[l.index("(") + 1 : l.rindex(")")]
                 rest = l[l.rindex(")") + 2 :].split()
                 procs[(pid, rest[19])] = (comm, int(rest[11]) + int(rest[12]), int(rest[21]) * 4096)
+                dstate += rest[0] == "D"  # uninterruptible sleep: stuck waiting, nearly always on disk
             except (ValueError, IndexError):
                 pass
 
@@ -144,6 +148,20 @@ class Host:
                 temp = (t, lim, want)
                 break
 
+        # PSI avg10: share of the last 10s that some / all runnable tasks were stalled.
+        psi, swp = {}, None
+        for l in b.get("@@I", []):
+            f = l.split()
+            if len(f) >= 3 and f[0] in ("io", "memory") and f[2].startswith("avg10="):
+                psi[(f[0], f[1])] = float(f[2][6:])
+            elif len(f) == 2 and f[0] in ("pswpin", "pswpout") and f[1].isdigit():
+                swp = (swp or 0) + int(f[1])
+        swap_rate = None  # bytes/s swapped in+out
+        if swp is not None:
+            if self._prev_swap and now > self._prev_swap[1]:
+                swap_rate = max(0, swp - self._prev_swap[0]) * 4096 / (now - self._prev_swap[1])
+            self._prev_swap = (swp, now)
+
         cpu_pct, top = None, []
         if self._prev_cpu:
             dt, di = total - self._prev_cpu[0], idle - self._prev_cpu[1]
@@ -161,7 +179,8 @@ class Host:
                       if k[0] != "1"), reverse=True)[:TOP_N]
 
         self.data = dict(cpu=cpu_pct, ncpu=ncpu, mem=(mt - ma, mt), swap=(st - sf, st),
-                         load=la[:3], tasks=len(procs), uptime=up, top=top, ram=ram, temp=temp)
+                         load=la[:3], tasks=len(procs), uptime=up, top=top, ram=ram, temp=temp,
+                         psi=psi, dstate=dstate, swap_rate=swap_rate)
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
 
 
@@ -185,7 +204,7 @@ def draw(scr, hosts, interval):
     cols = max(1, min(len(hosts), W // PW))
     pw = W // cols
     rows = -(-len(hosts) // cols)
-    PH = max(8, min(18, (H - 1) // rows))  # shrink the top lists to fit the terminal
+    PH = max(9, min(19, (H - 1) // rows))  # shrink the top lists to fit the terminal
     G, Y, R, C = (curses.color_pair(i) for i in (1, 2, 3, 4))
 
     def put(y, x, s, attr=0):
@@ -258,15 +277,39 @@ def draw(scr, hosts, interval):
                 put(y + 4, x + 7 + len(s), "%.0f° below throttle (%.0f)" % (lim - t, lim), heat(t, lim))
         else:
             put(y + 4, x + 5, "no sensors", curses.A_DIM)
-        n = max(0, min(TOP_N, (PH - 7 - (y - y0 - 1)) // 2))
+        # IO line: is the box waiting on disk (or swapping) rather than busy?
+        def lv(v, warn, bad):
+            return G if v < warn else Y if v < bad else R
+        psi, segs = d["psi"], []
+        if ("io", "some") in psi:
+            segs.append(("some %.0f%%" % psi[("io", "some")], lv(psi[("io", "some")], 10, 40)))
+            segs.append(("full %.0f%%" % psi.get(("io", "full"), 0), lv(psi.get(("io", "full"), 0), 5, 20)))
+        else:
+            segs.append(("no PSI", curses.A_DIM))
+        ds = d["dstate"]
+        segs.append(("D %d" % ds, G if ds <= 1 else Y if ds <= d["ncpu"] else R))
+        if d["swap_rate"] is not None:
+            r = d["swap_rate"]
+            segs.append(("swap %s/s" % human(r), lv(r / 1048576.0, 1, 10)))
+        if ("memory", "some") in psi:
+            segs.append(("ramwait %.0f%%" % psi[("memory", "some")], lv(psi[("memory", "some")], 10, 40)))
+        put(y + 5, x, "IO", curses.A_BOLD)
+        cx = x + 5
+        for text, attr in segs:  # most important first; drop what won't fit the panel
+            if cx + len(text) > x + pw - 2:
+                break
+            put(y + 5, cx, text, attr | curses.A_BOLD)
+            cx += len(text) + 2
+        n = max(0, min(TOP_N, (PH - 8 - (y - y0 - 1)) // 2))
         for j, (pct, cmd, pid) in enumerate(d["top"][:n]):
-            put(y + 5 + j, x + 1, "%6.1f%%" % pct, level(pct))
-            put(y + 5 + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
+            put(y + 6 + j, x + 1, "%6.1f%%" % pct, level(pct))
+            put(y + 6 + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
         for j, (rss, cmd, pid) in enumerate(d["ram"][:n]):
-            put(y + 5 + n + j, x + 1, "%7s" % human(rss), level(100.0 * rss / mt * 4 if mt else 0))
-            put(y + 5 + n + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
+            put(y + 6 + n + j, x + 1, "%7s" % human(rss), level(100.0 * rss / mt * 4 if mt else 0))
+            put(y + 6 + n + j, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], dim)
 
-    put(H - 1, 0, " monitorme  every %ss  q=quit " % interval, curses.A_REVERSE)
+    put(H - 1, 0, " monitorme  every %ss  q=quit  IO: some/full = %% of last 10s some/all tasks waited on disk,"
+        " D = procs stuck waiting, ramwait = waiting for memory " % interval, curses.A_REVERSE)
 
 
 def main(scr, hosts, interval):
