@@ -44,7 +44,8 @@ REMOTE = (
     " read p < $d/power1_average || read p < $d/power1_input || read p < $d/device/power1_average;"
     " k=-; read k < $d/power1_crit; [ $p = - ] || echo pw $n $p $k;"
     " [ $n = rpi_volt ] && read a < $d/in0_lcrit_alarm && echo uv $a; done 2>/dev/null;"
-    " for f in /sys/class/powercap/intel-rapl:?/energy_uj; do read e < $f && echo rapl $f $e; done 2>/dev/null;"
+    " for d in /sys/class/powercap/intel-rapl:?; do n=-; read n < $d/name; read e < $d/energy_uj && echo rapl $n $e;"
+    " done 2>/dev/null;"
     " echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
@@ -95,7 +96,7 @@ class Host:
         self._prev_cpu = None
         self._prev_procs = {}
         self._prev_swap = None  # (pages swapped in+out, time)
-        self._prev_rapl = None  # ({counter path: microjoules}, time)
+        self._prev_rapl = None  # ({domain name: microjoules}, remote uptime)
         self.undervolt = False  # Raspberry Pi supply has dipped below spec
         self.proc = None
 
@@ -222,7 +223,7 @@ class Host:
                             top.append((100.0 * d / per_core, args.get(key[0], comm), key[0]))
                 top = sorted(top, reverse=True)[:TOP_N]
         self._prev_cpu, self._prev_procs = (total, idle), procs
-        power = self.power(b.get("@@W", []), cpu_pct, now)
+        power = self.power(b.get("@@W", []), cpu_pct, up)
         ram = sorted(((rss, args.get(k[0], comm), k[0]) for k, (comm, _, rss) in procs.items()
                       if k[0] != "1"), reverse=True)[:TOP_N]
 
@@ -232,7 +233,7 @@ class Host:
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
 
     def power(self, lines, cpu_pct, now):
-        """(watts or None, how): how is battery | meter | est | vm."""
+        """(watts or None, how): how is battery | meter | psys | est | vm. now is the remote uptime."""
         model, board, chassis, vm, hdd, bat, wall, cpu_w, gpu_w, rapl = "", "", None, False, 0, 0.0, 0.0, None, 0.0, {}
         tdp_hint, undervolt = None, False
         for l in lines:
@@ -271,12 +272,18 @@ class Host:
                     gpu_w += w
             elif f[0] == "rapl" and len(f) == 3 and f[2].isdigit():
                 rapl[f[1]] = int(f[2])
+        # RAPL (readable only if someone opened it up, see README): package-N is the CPU,
+        # psys (newer Intel laptops) is the whole platform as the charger circuit sees it.
+        psys = None
         if rapl:
-            prev, self._prev_rapl = self._prev_rapl, (rapl, now)
-            if prev and now > prev[1]:  # counters wrap; skip a negative step
-                ds = [rapl[k] - prev[0][k] for k in rapl if k in prev[0] and rapl[k] >= prev[0][k]]
-                if ds:
-                    cpu_w = sum(ds) / 1e6 / (now - prev[1])
+            prev, self._prev_rapl = self._prev_rapl, (rapl, now)  # now = remote uptime, so ssh lag doesn't skew it
+            if prev and now > prev[1]:
+                w = {k: (rapl[k] - prev[0][k]) / 1e6 / (now - prev[1])
+                     for k in rapl if k in prev[0] and rapl[k] >= prev[0][k]}  # counters wrap; skip that step
+                pk = [v for k, v in w.items() if k.startswith("package")]
+                if pk:
+                    cpu_w = sum(pk)
+                psys = w.get("psys")
         self.undervolt = undervolt
         if vm:
             return None, "vm"
@@ -284,6 +291,8 @@ class Host:
             return bat, "battery"
         if wall:
             return wall, "meter"
+        if psys:
+            return psys, "psys"
         idle, tdp = guess_power(model, chassis, board)
         tdp = tdp_hint or tdp
         if cpu_w is None:
@@ -508,7 +517,7 @@ def draw(scr, hosts, interval):
             put(y + 5, tx, "no sensors", curses.A_DIM)
             tx += 12
         if pstr and tx + len(pstr) <= end:
-            measured = d["power"][1] in ("battery", "meter")
+            measured = d["power"][1] in ("battery", "meter", "psys")
             put(y + 5, tx, pstr, curses.A_DIM if pstr == "VM" else (C if measured else 0) | curses.A_BOLD)
         # IO line: is the box waiting on disk (or swapping) rather than busy?
         def lv(v, warn, bad):
@@ -620,8 +629,9 @@ LOAD / TEMP
                   control value, not a real temperature.
   ~46W            power draw. ~ = estimated: idle for the chassis type + CPU's rated
                   power x CPU use + 5W per spinning disk (Raspberry Pis by board).
-                  No ~ (cyan) = measured: laptop on battery, or a server's ACPI
-                  power meter. VM = virtual machine, left out of the totals.
+                  No ~ (cyan) = measured: laptop on battery, a server's ACPI power
+                  meter, or Intel's psys platform counter. With RAPL readable, the
+                  CPU part of an estimate is measured too. VM = left out of totals.
 
 PROCESSES
   Top 5 by CPU    100% = one full core, as in htop; dim when under 1%

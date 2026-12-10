@@ -97,10 +97,17 @@ Most machines can't tell you what they draw at the wall, so monitorme measures w
 
 - a laptop running on battery reports its own draw, which is the most accurate figure you'll get
 - an ACPI power meter (some servers have one) also covers the whole machine
-- RAPL, the CPU's own energy counter, replaces the CPU part of the estimate when it's readable; it's usually root-only, so you'd need a udev rule to open it up
+- RAPL, Intel's energy counters. `package` replaces the CPU part of the estimate with a real figure, and `psys`, which newer Intel laptops have, covers the whole platform as the charging circuit sees it, so it counts as measured. These counters are root-only by default (since CVE-2020-8694, a power side channel), so you need to open them up on each host. On single-user machines I think that's a fair trade; this udev rule does it at boot:
+
+  ```
+  # /etc/udev/rules.d/70-monitorme-rapl.rules
+  ACTION=="add", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", RUN+="/bin/chmod 0444 /sys%p/energy_uj"
+  ```
+
+  Run `sudo udevadm trigger --action=add --subsystem-match=powercap` to apply it without a reboot.
 - AMD GPU power sensors, and the `zenpower` CPU sensor, are added on top when present. The older `fam15h_power` sensor gives nonsense live readings on some APUs, so only its rated-power figure is used
 
-Everything else is a guess: an idle figure for the chassis type (8W for a laptop or mini PC, 20W for a desktop, 70W for a rack server), plus the CPU's rated power scaled by how busy it is, plus 5W for each spinning disk. Raspberry Pis are recognised by board model and get their own small figures (a Pi 1 idles at under 2W, a Pi 5 at about 3W). The rated power is worked out from the model number, so an `i7-8850H` counts as 45W and a `Ryzen 7 5800X` as 105W. Graphics cards, fans and screens aren't counted, so a gaming desktop will read low. Plugged-in laptops can't help either: with the battery full, the machine runs straight off the charger and nothing reports the draw. Treat the estimate as good for comparing machines and spotting the hungry one, not for checking your electricity bill. Virtual machines (spotted by the CPU's hypervisor flag or by DMI names like QEMU, Xen or Amazon EC2, which also catches ARM cloud VMs) show `VM` and are left out of the total, since their power is part of whatever host they run on.
+Everything else is a guess: an idle figure for the chassis type (8W for a laptop or mini PC, 20W for a desktop, 70W for a rack server), plus the CPU's rated power scaled by how busy it is, plus 5W for each spinning disk. Raspberry Pis are recognised by board model and get their own small figures (a Pi 1 idles at under 2W, a Pi 5 at about 3W). The rated power is worked out from the model number, so an `i7-8850H` counts as 45W and a `Ryzen 7 5800X` as 105W. Graphics cards, fans and screens aren't counted, so a gaming desktop will read low. A plugged-in laptop with a full battery runs straight off the charger, so the battery reports nothing; only `psys` sees the draw then. Treat the estimate as good for comparing machines and spotting the hungry one, not for checking your electricity bill. Virtual machines (spotted by the CPU's hypervisor flag or by DMI names like QEMU, Xen or Amazon EC2, which also catches ARM cloud VMs) show `VM` and are left out of the total, since their power is part of whatever host they run on.
 
 **Processes.** The top five by CPU (100% means one full core, as in htop) and then the top five by resident memory. Memory sizes are coloured by their share of that host's RAM: green from 1%, yellow from 10%, red from 25%. Command lines are shortened so the part that identifies the process fits. Long paths become `project/…/file.js`, and `--key=value` options and inline JSON are dropped.
 
