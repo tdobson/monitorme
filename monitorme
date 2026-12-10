@@ -249,7 +249,7 @@ def draw(scr, hosts, interval):
     cols = max(1, min(len(hosts), W // PW))
     pw = W // cols
     rows = -(-len(hosts) // cols)
-    PH = max(9, min(21, (H - 1) // rows))  # shrink the top lists to fit the terminal
+    PH = max(9, min(19, (H - 1) // rows))  # shrink the top lists to fit the terminal
     G, Y, R, C = (curses.color_pair(i) for i in (1, 2, 3, 4))
 
     def put(y, x, s, attr=0):
@@ -382,16 +382,10 @@ def draw(scr, hosts, interval):
                 break
             put(y + 3, cx, text, attr | curses.A_BOLD)
             cx += len(text) + 2
-        # Top lists, each under a small heading when there is room for one.
-        avail = PH - 8 - (y - y0 - 1)
-        heads = (avail - 2) // 2 >= 3
-        n = max(0, min(TOP_N, (avail - 2 * heads) // 2))
+        # Top CPU then top RAM processes; RAM sizes are cyan to tell the lists apart.
+        n = max(0, min(TOP_N, (PH - 8 - (y - y0 - 1)) // 2))
         ly = y + 6
-        lists = (("CPU  (100% = one core)", d["top"]), ("RAM  (resident)", d["ram"]))
-        for k, (title, rows_) in enumerate(lists):
-            if heads:
-                put(ly, x + 1, title, C | curses.A_DIM)
-                ly += 1
+        for k, rows_ in enumerate((d["top"], d["ram"])):
             for pct_or_rss, cmd, pid in rows_[:n]:
                 if k == 0:
                     quiet = pct_or_rss < 1
