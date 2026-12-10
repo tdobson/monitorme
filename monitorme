@@ -35,11 +35,13 @@ REMOTE = (
     " grep ^pswp /proc/vmstat; grep ^procs_blocked /proc/stat;"
     " echo @@W; c=-; read c < /sys/class/dmi/id/chassis_type 2>/dev/null; echo chassis $c;"
     " grep -m1 ^model.name /proc/cpuinfo; grep -m1 -o -w hypervisor /proc/cpuinfo;"
+    " echo board $(cat /proc/device-tree/model 2>/dev/null);"
     " for d in /sys/block/sd*; do r=- z=-; read r < $d/queue/rotational; read z < $d/size; echo disk $r $z; done 2>/dev/null;"
     " for d in /sys/class/power_supply/*; do t=- p=- c=- v=- s=-; read t < $d/type; read p < $d/power_now;"
     " read c < $d/current_now; read v < $d/voltage_now; read s < $d/status; echo ps $t $p $c $v $s; done 2>/dev/null;"
-    " for d in /sys/class/hwmon/hwmon*; do n=- p=-; read n < $d/name;"
-    " read p < $d/power1_average || read p < $d/power1_input; [ $p = - ] || echo pw $n $p; done 2>/dev/null;"
+    " for d in /sys/class/hwmon/hwmon*; do n=- p=-; read n < $d/name || read n < $d/device/name;"
+    " read p < $d/power1_average || read p < $d/power1_input || read p < $d/device/power1_average;"
+    " [ $p = - ] || echo pw $n $p; done 2>/dev/null;"
     " for f in /sys/class/powercap/intel-rapl:?/energy_uj; do read e < $f && echo rapl $f $e; done 2>/dev/null;"
     " echo @@E; sleep {interval}; done"
 )
@@ -58,7 +60,7 @@ TCTL_SENSORS = ("k10temp", "zenpower")
 # Power. Measured when the hardware says (battery while discharging, ACPI power
 # meter, RAPL or AMD CPU sensors, GPU sensors), otherwise a rough estimate:
 # idle watts for the chassis type + the CPU's rated power x CPU use + 5W per HDD.
-WALL_POWER = ("power_meter",)  # hwmon names that read the whole machine
+WALL_POWER = ("power_meter",)  # whole machine; acpi_power_meter keeps name/power1_average under device/
 CPU_POWER = ("fam15h_power", "zenpower")
 GPU_POWER = ("amdgpu", "nouveau", "radeon")
 LAPTOP, MINI, SERVER = {8, 9, 10, 14, 31, 32}, {35, 36}, {17, 23, 25, 28}
@@ -68,6 +70,10 @@ SUFFIX_TDP = (("HX", 55), ("H", 45), ("U", 15), ("Y", 7), ("QM", 45), ("MQ", 45)
 FAMILY_TDP = (("EPYC", 180), ("THREADRIPPER", 280), ("XEON", 95), ("NEO", 25), ("ATOM", 10),
               ("CELERON", 15), ("PENTIUM", 15), ("ATHLON", 35))
 HDD_WATTS = 5
+# Raspberry Pi (idle W, extra W flat out) by generation, from the device-tree board name.
+# "Raspberry Pi Model B Rev 2" is a Pi 1; "Pi 400" counts as a Pi 4.
+PI_POWER = {1: (1.7, 0.6), 2: (1.3, 1.5), 3: (1.9, 3.0), 4: (2.7, 4.0), 5: (3.0, 6.0),
+            "ZERO": (0.5, 0.5), "ZERO 2": (0.7, 1.5)}
 # Electricity price in pounds per kWh, for the 30-day cost in the footer. Override with --price or MONITORME_PRICE.
 PRICE = 0.30
 
@@ -221,13 +227,15 @@ class Host:
 
     def power(self, lines, cpu_pct, now):
         """(watts or None, how): how is battery | meter | est | vm."""
-        model, chassis, vm, hdd, bat, wall, cpu_w, gpu_w, rapl = "", None, False, 0, 0.0, 0.0, None, 0.0, {}
+        model, board, chassis, vm, hdd, bat, wall, cpu_w, gpu_w, rapl = "", "", None, False, 0, 0.0, 0.0, None, 0.0, {}
         for l in lines:
             f = l.split()
             if not f:
                 continue
             if l.startswith("model name"):
                 model = l.partition(":")[2].strip()
+            elif f[0] == "board":
+                board = " ".join(f[1:])
             elif f[0] == "hypervisor":
                 vm = True
             elif f[0] == "chassis" and len(f) == 2 and f[1].isdigit():
@@ -261,7 +269,7 @@ class Host:
             return bat, "battery"
         if wall:
             return wall, "meter"
-        idle, tdp = guess_power(model, chassis)
+        idle, tdp = guess_power(model, chassis, board)
         if cpu_w is None:
             if cpu_pct is None:
                 return None, "est"
@@ -269,11 +277,16 @@ class Host:
         return idle + cpu_w + gpu_w + HDD_WATTS * hdd, "est"
 
 
-def guess_power(model, chassis):
+def guess_power(model, chassis, board=""):
     """Rough (idle watts at the wall, extra watts with every core busy)."""
-    m = model.upper()
-    if not m:  # ARM boards have no "model name" line
-        return 3, 5
+    m, bd = model.upper(), board.upper()
+    pi = re.search(r"RASPBERRY PI (ZERO 2|ZERO|COMPUTE MODULE (\d)|(\d))?", bd)
+    if pi:  # headless, at the USB input
+        if pi.group(1) in ("ZERO", "ZERO 2"):
+            return PI_POWER[pi.group(1)]
+        return PI_POWER.get(int(pi.group(2) or pi.group(3) or 1), PI_POWER[5])
+    if not m or "ARM" in m or bd:  # other ARM boards (some have no "model name" line at all)
+        return 3, 4
     idle = 8 if chassis in LAPTOP or chassis in MINI else 70 if chassis in SERVER else 20
     tdp = next((w for k, w in FAMILY_TDP if k in m), None)
     if tdp is None:
@@ -292,7 +305,7 @@ def fmt_power(p):
         return "VM"
     if w is None:
         return ""
-    return ("~" if how == "est" else "") + "%.0fW" % w
+    return ("~" if how == "est" else "") + ("%.1fW" if w < 10 else "%.0fW") % w
 
 
 def short_path(a):
@@ -586,9 +599,10 @@ LOAD / TEMP
   Temp            CPU package sensor and how far below its throttle point it is.
                   Compare hosts by that headroom, not raw degrees. AMD "Tctl" is a
                   control value, not a real temperature.
-  ~46W            power draw. ~ = estimated (idle for the chassis type + CPU's rated
-                  power x CPU use + 5W per spinning disk). No ~ = measured (laptop
-                  on battery, ACPI power meter). VM = virtual, left out of totals.
+  ~46W            power draw. ~ = estimated: idle for the chassis type + CPU's rated
+                  power x CPU use + 5W per spinning disk (Raspberry Pis by board).
+                  No ~ (cyan) = measured: laptop on battery, or a server's ACPI
+                  power meter. VM = virtual machine, left out of the totals.
 
 PROCESSES
   Top 5 by CPU    100% = one full core, as in htop; dim when under 1%
