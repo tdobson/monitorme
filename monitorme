@@ -452,28 +452,31 @@ def draw(scr, hosts, interval):
         load = " ".join(d["load"])
         put(y + 4, x, "Load", curses.A_BOLD)
         put(y + 4, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
-        lx = x + 7 + len(load)
-        pstr, room = fmt_power(d["power"]), x + pw - 2 - lx
-        up, days = fmt_uptime(d["uptime"]), "%dd" % (d["uptime"] // 86400)
-        # Squeeze to fit the power figure: drop uptime hours first, then the task count.
-        fits = ["Up %s  Tasks %d" % (u, d["tasks"]) for u in (up, days)] + ["Up " + days]
-        info = next((f for f in fits if len(f) + 2 + len(pstr) <= room), fits[-1]) if pstr else fits[0]
-        put(y + 4, lx, info, dim)
-        if pstr and len(info) + 2 + len(pstr) <= room:
-            measured = d["power"][1] in ("battery", "meter")
-            put(y + 4, lx + len(info) + 2, pstr, curses.A_DIM if pstr == "VM" else
-                (C if measured else 0) | curses.A_BOLD)
+        put(y + 4, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
         put(y + 5, x, "Temp", curses.A_BOLD)
+        tx, end = x + 5, x + pw - 2
+        pstr = fmt_power(d["power"])
         if d["temp"]:
             t, lim, name = d["temp"]
             s = ("CPU Tctl %.0f" if name in TCTL_SENSORS else "CPU %.0f°C") % t
             if name == "acpitz":
                 s = "ACPI %.0f°C" % t
-            put(y + 5, x + 5, s, heat(t, lim) | curses.A_BOLD)
+            put(y + 5, tx, s, heat(t, lim) | curses.A_BOLD)
+            tx += len(s) + 2
             if lim:
-                put(y + 5, x + 7 + len(s), "%.0f° below throttle (%.0f)" % (lim - t, lim), heat(t, lim))
+                # Shorten the headroom text if that's what it takes to fit the power figure.
+                fits = ["%.0f° below throttle (%.0f)" % (lim - t, lim), "%.0f° below throttle" % (lim - t),
+                        "%.0f° headroom" % (lim - t)]
+                room = end - tx - (len(pstr) + 2 if pstr else 0)
+                txt = next((f for f in fits if len(f) <= room), fits[-1])
+                put(y + 5, tx, txt, heat(t, lim))
+                tx += len(txt) + 2
         else:
-            put(y + 5, x + 5, "no sensors", curses.A_DIM)
+            put(y + 5, tx, "no sensors", curses.A_DIM)
+            tx += 12
+        if pstr and tx + len(pstr) <= end:
+            measured = d["power"][1] in ("battery", "meter")
+            put(y + 5, tx, pstr, curses.A_DIM if pstr == "VM" else (C if measured else 0) | curses.A_BOLD)
         # IO line: is the box waiting on disk (or swapping) rather than busy?
         def lv(v, warn, bad):
             return G if v < warn else Y if v < bad else R
@@ -515,17 +518,29 @@ def draw(scr, hosts, interval):
                 ly += 1
             ly += n - len(rows_[:n])  # keep the RAM list aligned across panels
 
-    # Total power across the hosts that are up and not VMs (a VM's watts belong to its host).
-    ps = [h.data["power"] for h in hosts if h.data and h.status == "up" and h.data["power"][0] is not None]
-    tot = sum(w for w, _ in ps)
-    est = sum(how == "est" for _, how in ps)
-    real = [h for h in hosts if not (h.data and h.data["power"][1] == "vm")]
-    note = "all estimated" if est == len(ps) else "%d measured" % (len(ps) - est) if not est else \
-        "%d measured, %d estimated" % (len(ps) - est, est)
-    total = " Power %s%.0fW  %.1f kWh/day  (%d of %d hosts, %s) " % (
-        "~" if est else "", tot, tot * 24 / 1000, len(ps), len(real), note) if ps else " Power ... "
-    put(H - 1, 0, total, C | curses.A_REVERSE | curses.A_BOLD)
-    put(H - 1, len(total), " monitorme  every %ss  q=quit  ~ = estimated power  IO (last 10s): wait = %% of time"
+    # Fleet totals at the bottom left, over the hosts that are up. CPU is weighted by core count.
+    live = [h.data for h in hosts if h.data and h.status == "up"]
+    segs = [(" %d/%d up " % (len(live), len(hosts)), (G if len(live) == len(hosts) else R))]
+    busy = [d for d in live if d["cpu"] is not None]
+    if busy:
+        cores = sum(d["ncpu"] for d in busy)
+        pct = sum(d["cpu"] * d["ncpu"] for d in busy) / cores
+        segs.append((" CPU %.0f%% of %d cores " % (pct, cores), level(pct)))
+    if live:
+        mu, mt = sum(d["mem"][0] for d in live), sum(d["mem"][1] for d in live)
+        segs.append((" RAM %s/%s " % (human(mu), human(mt)), level(100.0 * mu / mt if mt else 0)))
+    # Power leaves out VMs: their watts belong to the machine they run on.
+    ps = [d["power"] for d in live if d["power"][0] is not None]
+    if ps:
+        tot, est = sum(w for w, _ in ps), sum(how == "est" for _, how in ps)
+        note = "all estimated" if est == len(ps) else "%d measured" % (len(ps) - est) if not est else \
+            "%d measured, %d estimated" % (len(ps) - est, est)
+        segs.append((" Power %s%.0fW (%s)  %.1f kWh/day " % ("~" if est else "", tot, note, tot * 24 / 1000), C))
+    fx = 0
+    for text, attr in segs:
+        put(H - 1, fx, text, attr | curses.A_REVERSE | curses.A_BOLD)
+        fx += len(text)
+    put(H - 1, fx, " monitorme  every %ss  q=quit  ~ = estimated power  IO (last 10s): wait = %% of time"
         " a task waited on disk, stall = %% of time every task did, ramwait = %% a task waited for RAM,"
         " blocked = tasks stuck on IO now " % interval, curses.A_REVERSE)
 

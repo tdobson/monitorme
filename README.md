@@ -10,8 +10,8 @@ I wrote it to replace a screen of tiled terminals each running htop over ssh. Th
  Mem[||||||||||||||||||||            ] 19.6G/31.2G          Mem[|||||||||||||||||||||||||||||   ] 6.9G/7.7G
  Swp[||||                            ] 1.1G/8.0G            Swp[|||||||||                       ] 2.3G/8.0G
  IO   wait 2%  stall 0%  swap 0B/s  ramwait 0%  blocked 0   IO   wait 97%  stall 88%  swap 3M/s  ramwait 14%
- Load 9.82 9.40 8.75  Up 41d 06:12  Tasks 412  ~122W        Load 16.75 15.20 12.04  Up 14d 05:46  Tasks 305  ~42W
- Temp CPU 94°C  6° below throttle (100)                     Temp CPU 41°C  59° below throttle (100)
+ Load 9.82 9.40 8.75  Up 41d 06:12  Tasks 412               Load 16.75 15.20 12.04  Up 14d 05:46  Tasks 305
+ Temp CPU 94°C  6° below throttle (100)  ~122W              Temp CPU 41°C  59° below throttle (100)  ~42W
    312.5% ffmpeg -i input.mkv -c:v libx264 -preset slow         3.9% rsync -a /srv/photos/ backup:/photos/
    188.0% node shop/…/server.js                                 2.2% restic backup /home
     96.1% python3 resize_images.py --all                        1.0% kworker/u8:2
@@ -23,7 +23,7 @@ I wrote it to replace a screen of tiled terminals each running htop over ssh. Th
      612M python3 resize_images.py --all                        120M systemd-journald
      180M redis-server *:6379                                    64M sshd-session
 
- Power ~164W  3.9 kWh/day  (2 of 2 hosts, all estimated)  monitorme  every 5s  q=quit ...
+ 2/2 up  CPU 67% of 12 cores  RAM 26.5G/38.9G  Power ~164W (all estimated)  3.9 kWh/day  monitorme  every 5s ...
 ```
 
 Host and process names here are made up; the layout is real. In colour, problems show up in yellow and red. Here `web1` is busy and running close to its thermal limit. `backup1` has idle CPUs but a high load, because almost everything on it is waiting for the disk.
@@ -51,6 +51,8 @@ The hosts file is just names separated by spaces or newlines, with `#` comments:
 web1 db1
 backup1   # the slow one
 ```
+
+The footer adds the fleet up: how many hosts are up, CPU use across all of them (weighted by core count, so a 12-core box counts for more than a 2-core one), total RAM in use and total power.
 
 Press `q` to quit. Panels are laid out in a grid that fits the terminal, and the process lists shrink if there isn't room for all of them.
 
@@ -87,7 +89,7 @@ High load with low CPU and a red IO line nearly always means a slow or overloade
 
 **Temp.** The CPU package sensor, shown next to that chip's own throttle point, and coloured by the headroom between them. Different CPUs report temperature differently, so raw degrees aren't a fair comparison across machines. Older AMD chips report `Tctl`, a control value rather than a real temperature, and it is labelled as such. Virtual machines usually have no sensors.
 
-**Power.** The watts at the end of the Load line, with the total for every host and a kWh-per-day figure at the bottom left. A number with `~` in front is an estimate; without it, it was measured.
+**Power.** The watts at the end of the Temp line. The total for all hosts, with a kWh-per-day figure, is in the footer. A number with `~` in front is an estimate; without it, it was measured.
 
 Most machines can't tell you what they draw at the wall, so monitorme measures where it can:
 
