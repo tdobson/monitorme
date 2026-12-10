@@ -23,7 +23,7 @@ I wrote it to replace a screen of tiled terminals each running htop over ssh. Th
      612M python3 resize_images.py --all                        120M systemd-journald
      180M redis-server *:6379                                    64M sshd-session
 
- 2/2 up  CPU 67% of 12 cores  RAM 26.5G/38.9G  Power ~164W (all estimated)  3.9 kWh/day  monitorme  every 5s ...
+ 2/2 up  CPU 67% of 12 cores  RAM 26.5G/38.9G  Power ~164W (all estimated)  3.9 kWh/day  ~£35.42 per 30 days at 30p/kWh  monitorme ...
 ```
 
 Host and process names here are made up; the layout is real. In colour, problems show up in yellow and red. Here `web1` is busy and running close to its thermal limit. `backup1` has idle CPUs but a high load, because almost everything on it is waiting for the disk.
@@ -42,6 +42,7 @@ ln -s "$PWD/monitorme/monitorme" ~/.local/bin/monitorme
 ```sh
 monitorme web1 db1 backup1        # host names as you'd pass them to ssh
 monitorme -i 10 web1 db1          # sample every 10 seconds instead of 5
+monitorme -p 0.245 web1 db1       # electricity at 24.5p per kWh (default 30p)
 monitorme                         # use the hosts listed in ~/.config/monitorme/hosts
 ```
 
@@ -89,7 +90,7 @@ High load with low CPU and a red IO line nearly always means a slow or overloade
 
 **Temp.** The CPU package sensor, shown next to that chip's own throttle point, and coloured by the headroom between them. Different CPUs report temperature differently, so raw degrees aren't a fair comparison across machines. Older AMD chips report `Tctl`, a control value rather than a real temperature, and it is labelled as such. Virtual machines usually have no sensors.
 
-**Power.** The watts at the end of the Temp line. The total for all hosts, with a kWh-per-day figure, is in the footer. A number with `~` in front is an estimate; without it, it was measured.
+**Power.** The watts at the end of the Temp line. The footer has the total for all hosts, the kWh per day, and what that comes to over 30 days. The cost assumes 30p per kWh; change it with `-p` (in pounds, so `-p 0.245` for 24.5p) or by setting `MONITORME_PRICE` in your shell profile. A number with `~` in front is an estimate; without it, it was measured.
 
 Most machines can't tell you what they draw at the wall, so monitorme measures where it can:
 

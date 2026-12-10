@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Tim Dobson
 """monitorme - tiny multi-host resource monitor over SSH.
 
-Usage: monitorme [-i SECONDS] [HOST ...]
+Usage: monitorme [-i SECONDS] [-p POUNDS_PER_KWH] [HOST ...]
 With no hosts it reads them from ~/.config/monitorme/hosts (whitespace or one per line, # comments).
 
 One persistent ssh session per host runs a small sh loop that dumps /proc
@@ -68,6 +68,8 @@ SUFFIX_TDP = (("HX", 55), ("H", 45), ("U", 15), ("Y", 7), ("QM", 45), ("MQ", 45)
 FAMILY_TDP = (("EPYC", 180), ("THREADRIPPER", 280), ("XEON", 95), ("NEO", 25), ("ATOM", 10),
               ("CELERON", 15), ("PENTIUM", 15), ("ATHLON", 35))
 HDD_WATTS = 5
+# Electricity price in pounds per kWh, for the 30-day cost in the footer. Override with --price or MONITORME_PRICE.
+PRICE = 0.30
 
 
 class Host:
@@ -535,7 +537,10 @@ def draw(scr, hosts, interval):
         tot, est = sum(w for w, _ in ps), sum(how == "est" for _, how in ps)
         note = "all estimated" if est == len(ps) else "%d measured" % (len(ps) - est) if not est else \
             "%d measured, %d estimated" % (len(ps) - est, est)
-        segs.append((" Power %s%.0fW (%s)  %.1f kWh/day " % ("~" if est else "", tot, note, tot * 24 / 1000), C))
+        kwh = tot * 24 / 1000
+        rate = "%gp" % round(PRICE * 100, 2) if PRICE < 1 else "£%g" % PRICE
+        segs.append((" Power %s%.0fW (%s)  %.1f kWh/day  %s£%.2f per 30 days at %s/kWh " % (
+            "~" if est else "", tot, note, kwh, "~" if est else "", kwh * 30 * PRICE, rate), C))
     fx = 0
     for text, attr in segs:
         put(H - 1, fx, text, attr | curses.A_REVERSE | curses.A_BOLD)
@@ -562,6 +567,8 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Tiny multi-host resource monitor over SSH")
     ap.add_argument("hosts", nargs="*", help="ssh host names (default: those in %s)" % HOSTS_FILE)
     ap.add_argument("-i", "--interval", type=int, default=5, help="seconds between samples (default 5)")
+    ap.add_argument("-p", "--price", type=float, default=float(os.environ.get("MONITORME_PRICE", PRICE)),
+                    help="electricity price in pounds per kWh, for the 30-day cost (default %.2f, or $MONITORME_PRICE)" % PRICE)
     a = ap.parse_args()
     if not a.hosts:
         try:
@@ -571,6 +578,7 @@ if __name__ == "__main__":
             pass
     if not a.hosts:
         ap.error("no hosts given and none listed in %s" % HOSTS_FILE)
+    PRICE = a.price
     hosts = [Host(h, a.interval) for h in a.hosts]
     for h in hosts:
         threading.Thread(target=h.run, daemon=True).start()
