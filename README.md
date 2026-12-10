@@ -1,6 +1,6 @@
 # monitorme
 
-A small terminal dashboard for keeping an eye on several Linux machines at once over SSH. For each host it shows CPU, RAM, swap, disk pressure, load, uptime, CPU temperature and the top processes by CPU and by memory, with a one-line verdict so you can see which box needs attention without reading every number.
+A small terminal dashboard for keeping an eye on several Linux machines at once over SSH. For each host it shows CPU, RAM, swap, disk pressure, load, uptime, CPU temperature, power draw and the top processes by CPU and by memory, with a one-line verdict so you can see which box needs attention without reading every number.
 
 I wrote it to replace a screen of tiled terminals each running htop over ssh. That worked, but with a dozen machines it was hard to tell at a glance which one was struggling, and why.
 
@@ -10,7 +10,7 @@ I wrote it to replace a screen of tiled terminals each running htop over ssh. Th
  Mem[||||||||||||||||||||            ] 19.6G/31.2G          Mem[|||||||||||||||||||||||||||||   ] 6.9G/7.7G
  Swp[||||                            ] 1.1G/8.0G            Swp[|||||||||                       ] 2.3G/8.0G
  IO   wait 2%  stall 0%  swap 0B/s  ramwait 0%  blocked 0   IO   wait 97%  stall 88%  swap 3M/s  ramwait 14%
- Load 9.82 9.40 8.75  Up 41d 06:12  Tasks 412               Load 16.75 15.20 12.04  Up 14d 05:46  Tasks 305
+ Load 9.82 9.40 8.75  Up 41d 06:12  Tasks 412  ~122W        Load 16.75 15.20 12.04  Up 14d 05:46  Tasks 305  ~42W
  Temp CPU 94°C  6° below throttle (100)                     Temp CPU 41°C  59° below throttle (100)
    312.5% ffmpeg -i input.mkv -c:v libx264 -preset slow         3.9% rsync -a /srv/photos/ backup:/photos/
    188.0% node shop/…/server.js                                 2.2% restic backup /home
@@ -22,6 +22,8 @@ I wrote it to replace a screen of tiled terminals each running htop over ssh. Th
      1.2G ffmpeg -i input.mkv -c:v libx264 -preset slow         480M rsync -a /srv/photos/ backup:/photos/
      612M python3 resize_images.py --all                        120M systemd-journald
      180M redis-server *:6379                                    64M sshd-session
+
+ Power ~164W  3.9 kWh/day  (2 of 2 hosts, all estimated)  monitorme  every 5s  q=quit ...
 ```
 
 Host and process names here are made up; the layout is real. In colour, problems show up in yellow and red. Here `web1` is busy and running close to its thermal limit. `backup1` has idle CPUs but a high load, because almost everything on it is waiting for the disk.
@@ -84,6 +86,17 @@ SSH runs in batch mode, so it never stops to ask for a password. Use keys or an 
 High load with low CPU and a red IO line nearly always means a slow or overloaded disk, not a busy CPU.
 
 **Temp.** The CPU package sensor, shown next to that chip's own throttle point, and coloured by the headroom between them. Different CPUs report temperature differently, so raw degrees aren't a fair comparison across machines. Older AMD chips report `Tctl`, a control value rather than a real temperature, and it is labelled as such. Virtual machines usually have no sensors.
+
+**Power.** The watts at the end of the Load line, with the total for every host and a kWh-per-day figure at the bottom left. A number with `~` in front is an estimate; without it, it was measured.
+
+Most machines can't tell you what they draw at the wall, so monitorme measures where it can:
+
+- a laptop running on battery reports its own draw, which is the most accurate figure you'll get
+- an ACPI power meter (some servers have one) also covers the whole machine
+- RAPL, the CPU's own energy counter, replaces the CPU part of the estimate when it's readable; it's usually root-only, so you'd need a udev rule to open it up
+- AMD CPU and GPU power sensors are added on top when present
+
+Everything else is a guess: an idle figure for the chassis type (8W for a laptop or mini PC, 20W for a desktop, 70W for a rack server), plus the CPU's rated power scaled by how busy it is, plus 5W for each spinning disk. The rated power is worked out from the model number, so an `i7-8850H` counts as 45W and a `Ryzen 7 5800X` as 105W. Graphics cards, fans and screens aren't counted, so a gaming desktop will read low. Treat the estimate as good for comparing machines and spotting the hungry one, not for checking your electricity bill. Virtual machines show `VM` and are left out of the total, since their power is part of whatever host they run on.
 
 **Processes.** The top five by CPU (100% means one full core, as in htop) and then the top five by resident memory. Memory sizes are coloured by their share of that host's RAM: green from 1%, yellow from 10%, red from 25%. Command lines are shortened so the part that identifies the process fits. Long paths become `project/…/file.js`, and `--key=value` options and inline JSON are dropped.
 

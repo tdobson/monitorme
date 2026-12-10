@@ -13,6 +13,7 @@ Keys: q quit.
 import argparse
 import curses
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -22,6 +23,7 @@ import time
 # full command lines plus a /proc + hwmon dump. Only builtins, grep, cat, ps.
 # @@N lines are "hwmon-name temp1_input temp1_max temp1_crit" in millidegrees.
 # @@I lines are "io|memory some|full avg10=.. ..." (PSI), pswpin/pswpout page counts, procs_blocked.
+# @@W is power: DMI chassis, CPU model, spinning disks, battery, hwmon power sensors, RAPL counters.
 REMOTE = (
     "while read pids; do echo @@A; ps -ww -o pid=,args= -p \"$pids\" 2>/dev/null;"
     " echo @@C; grep ^cpu /proc/stat; echo @@M; cat /proc/meminfo;"
@@ -30,7 +32,16 @@ REMOTE = (
     " for d in /sys/class/hwmon/hwmon*; do n=- i=- m=- c=-; read n < $d/name; read i < $d/temp1_input;"
     " read m < $d/temp1_max; read c < $d/temp1_crit; echo $n $i $m $c; done 2>/dev/null;"
     " echo @@I; for f in io memory; do while read l; do echo $f $l; done < /proc/pressure/$f; done 2>/dev/null;"
-    " grep ^pswp /proc/vmstat; grep ^procs_blocked /proc/stat; echo @@E; sleep {interval}; done"
+    " grep ^pswp /proc/vmstat; grep ^procs_blocked /proc/stat;"
+    " echo @@W; c=-; read c < /sys/class/dmi/id/chassis_type 2>/dev/null; echo chassis $c;"
+    " grep -m1 ^model.name /proc/cpuinfo; grep -m1 -o -w hypervisor /proc/cpuinfo;"
+    " for d in /sys/block/sd*; do r=- z=-; read r < $d/queue/rotational; read z < $d/size; echo disk $r $z; done 2>/dev/null;"
+    " for d in /sys/class/power_supply/*; do t=- p=- c=- v=- s=-; read t < $d/type; read p < $d/power_now;"
+    " read c < $d/current_now; read v < $d/voltage_now; read s < $d/status; echo ps $t $p $c $v $s; done 2>/dev/null;"
+    " for d in /sys/class/hwmon/hwmon*; do n=- p=-; read n < $d/name;"
+    " read p < $d/power1_average || read p < $d/power1_input; [ $p = - ] || echo pw $n $p; done 2>/dev/null;"
+    " for f in /sys/class/powercap/intel-rapl:?/energy_uj; do read e < $f && echo rapl $f $e; done 2>/dev/null;"
+    " echo @@E; sleep {interval}; done"
 )
 TOP_N = 5
 # Command-line noise dropped from the process lists so the identifying part fits.
@@ -44,6 +55,19 @@ HOSTS_FILE = os.path.expanduser("~/.config/monitorme/hosts")
 # chips. k10temp/zenpower report Tctl, a control value rather than real degrees.
 CPU_SENSORS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal", "acpitz")
 TCTL_SENSORS = ("k10temp", "zenpower")
+# Power. Measured when the hardware says (battery while discharging, ACPI power
+# meter, RAPL or AMD CPU sensors, GPU sensors), otherwise a rough estimate:
+# idle watts for the chassis type + the CPU's rated power x CPU use + 5W per HDD.
+WALL_POWER = ("power_meter",)  # hwmon names that read the whole machine
+CPU_POWER = ("fam15h_power", "zenpower")
+GPU_POWER = ("amdgpu", "nouveau", "radeon")
+LAPTOP, MINI, SERVER = {8, 9, 10, 14, 31, 32}, {35, 36}, {17, 23, 25, 28}
+# Rated CPU power by model-number suffix, first prefix match wins (i7-8850H -> H).
+SUFFIX_TDP = (("HX", 55), ("H", 45), ("U", 15), ("Y", 7), ("QM", 45), ("MQ", 45), ("M", 35),
+              ("T", 35), ("K", 125), ("X3D", 120), ("X", 105), ("GE", 35), ("G", 65), ("P", 28))
+FAMILY_TDP = (("EPYC", 180), ("THREADRIPPER", 280), ("XEON", 95), ("NEO", 25), ("ATOM", 10),
+              ("CELERON", 15), ("PENTIUM", 15), ("ATHLON", 35))
+HDD_WATTS = 5
 
 
 class Host:
@@ -58,6 +82,7 @@ class Host:
         self._prev_cpu = None
         self._prev_procs = {}
         self._prev_swap = None  # (pages swapped in+out, time)
+        self._prev_rapl = None  # ({counter path: microjoules}, time)
         self.proc = None
 
     def command(self):
@@ -73,7 +98,7 @@ class Host:
     def run(self):
         while True:
             self.status = "connecting"
-            self._prev_cpu, self._prev_procs, self._prev_swap = None, {}, None
+            self._prev_cpu, self._prev_procs, self._prev_swap, self._prev_rapl = None, {}, None, None
             try:
                 self.proc = p = subprocess.Popen(self.command(), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, stdin=subprocess.PIPE,
@@ -183,13 +208,89 @@ class Host:
                             top.append((100.0 * d / per_core, args.get(key[0], comm), key[0]))
                 top = sorted(top, reverse=True)[:TOP_N]
         self._prev_cpu, self._prev_procs = (total, idle), procs
+        power = self.power(b.get("@@W", []), cpu_pct, now)
         ram = sorted(((rss, args.get(k[0], comm), k[0]) for k, (comm, _, rss) in procs.items()
                       if k[0] != "1"), reverse=True)[:TOP_N]
 
         self.data = dict(cpu=cpu_pct, ncpu=ncpu, mem=(mt - ma, mt), swap=(st - sf, st),
                          load=la[:3], tasks=len(procs), uptime=up, top=top, ram=ram, temp=temp,
-                         psi=psi, dstate=dstate, swap_rate=swap_rate)
+                         psi=psi, dstate=dstate, swap_rate=swap_rate, power=power)
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
+
+    def power(self, lines, cpu_pct, now):
+        """(watts or None, how): how is battery | meter | est | vm."""
+        model, chassis, vm, hdd, bat, wall, cpu_w, gpu_w, rapl = "", None, False, 0, 0.0, 0.0, None, 0.0, {}
+        for l in lines:
+            f = l.split()
+            if not f:
+                continue
+            if l.startswith("model name"):
+                model = l.partition(":")[2].strip()
+            elif f[0] == "hypervisor":
+                vm = True
+            elif f[0] == "chassis" and len(f) == 2 and f[1].isdigit():
+                chassis = int(f[1])
+            elif f[0] == "disk" and len(f) == 3 and f[1] == "1" and f[2].isdigit() and int(f[2]) > 2e8:
+                hdd += 1  # over 100GB: USB sticks can claim to be rotational
+            elif f[0] == "ps" and len(f) >= 6 and f[1] == "Battery" and f[5] == "Discharging":
+                if f[2].isdigit() and int(f[2]) > 0:
+                    bat += int(f[2]) / 1e6
+                elif f[3].isdigit() and f[4].isdigit():
+                    bat += int(f[3]) * int(f[4]) / 1e12
+            elif f[0] == "pw" and len(f) == 3 and f[2].isdigit():
+                w = int(f[2]) / 1e6
+                if f[1].startswith(WALL_POWER):
+                    wall += w
+                elif f[1] in CPU_POWER:
+                    cpu_w = (cpu_w or 0) + w
+                elif f[1] in GPU_POWER:
+                    gpu_w += w
+            elif f[0] == "rapl" and len(f) == 3 and f[2].isdigit():
+                rapl[f[1]] = int(f[2])
+        if rapl:
+            prev, self._prev_rapl = self._prev_rapl, (rapl, now)
+            if prev and now > prev[1]:  # counters wrap; skip a negative step
+                ds = [rapl[k] - prev[0][k] for k in rapl if k in prev[0] and rapl[k] >= prev[0][k]]
+                if ds:
+                    cpu_w = sum(ds) / 1e6 / (now - prev[1])
+        if vm:
+            return None, "vm"
+        if bat:
+            return bat, "battery"
+        if wall:
+            return wall, "meter"
+        idle, tdp = guess_power(model, chassis)
+        if cpu_w is None:
+            if cpu_pct is None:
+                return None, "est"
+            cpu_w = tdp * cpu_pct / 100.0
+        return idle + cpu_w + gpu_w + HDD_WATTS * hdd, "est"
+
+
+def guess_power(model, chassis):
+    """Rough (idle watts at the wall, extra watts with every core busy)."""
+    m = model.upper()
+    if not m:  # ARM boards have no "model name" line
+        return 3, 5
+    idle = 8 if chassis in LAPTOP or chassis in MINI else 70 if chassis in SERVER else 20
+    tdp = next((w for k, w in FAMILY_TDP if k in m), None)
+    if tdp is None:
+        if re.search(r"\b[NJ]\d{3,4}\b", m):  # Intel N100, J4125 and friends
+            tdp = 10
+        else:
+            num = re.search(r"\b(?:I\d-)?\d{3,5}([A-Z]{0,3})\b", m)
+            suf = num.group(1) if num else ""
+            tdp = next((w for k, w in SUFFIX_TDP if suf.startswith(k)), 65)
+    return idle, tdp
+
+
+def fmt_power(p):
+    w, how = p
+    if how == "vm":
+        return "VM"
+    if w is None:
+        return ""
+    return ("~" if how == "est" else "") + "%.0fW" % w
 
 
 def short_path(a):
@@ -351,7 +452,17 @@ def draw(scr, hosts, interval):
         load = " ".join(d["load"])
         put(y + 4, x, "Load", curses.A_BOLD)
         put(y + 4, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
-        put(y + 4, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
+        lx = x + 7 + len(load)
+        pstr, room = fmt_power(d["power"]), x + pw - 2 - lx
+        up, days = fmt_uptime(d["uptime"]), "%dd" % (d["uptime"] // 86400)
+        # Squeeze to fit the power figure: drop uptime hours first, then the task count.
+        fits = ["Up %s  Tasks %d" % (u, d["tasks"]) for u in (up, days)] + ["Up " + days]
+        info = next((f for f in fits if len(f) + 2 + len(pstr) <= room), fits[-1]) if pstr else fits[0]
+        put(y + 4, lx, info, dim)
+        if pstr and len(info) + 2 + len(pstr) <= room:
+            measured = d["power"][1] in ("battery", "meter")
+            put(y + 4, lx + len(info) + 2, pstr, curses.A_DIM if pstr == "VM" else
+                (C if measured else 0) | curses.A_BOLD)
         put(y + 5, x, "Temp", curses.A_BOLD)
         if d["temp"]:
             t, lim, name = d["temp"]
@@ -404,9 +515,19 @@ def draw(scr, hosts, interval):
                 ly += 1
             ly += n - len(rows_[:n])  # keep the RAM list aligned across panels
 
-    put(H - 1, 0, " monitorme  every %ss  q=quit  IO (last 10s): wait = %% of time a task waited on disk,"
-        " stall = %% of time every task did, ramwait = %% a task waited for RAM, blocked = tasks stuck on IO now "
-        % interval, curses.A_REVERSE)
+    # Total power across the hosts that are up and not VMs (a VM's watts belong to its host).
+    ps = [h.data["power"] for h in hosts if h.data and h.status == "up" and h.data["power"][0] is not None]
+    tot = sum(w for w, _ in ps)
+    est = sum(how == "est" for _, how in ps)
+    real = [h for h in hosts if not (h.data and h.data["power"][1] == "vm")]
+    note = "all estimated" if est == len(ps) else "%d measured" % (len(ps) - est) if not est else \
+        "%d measured, %d estimated" % (len(ps) - est, est)
+    total = " Power %s%.0fW  %.1f kWh/day  (%d of %d hosts, %s) " % (
+        "~" if est else "", tot, tot * 24 / 1000, len(ps), len(real), note) if ps else " Power ... "
+    put(H - 1, 0, total, C | curses.A_REVERSE | curses.A_BOLD)
+    put(H - 1, len(total), " monitorme  every %ss  q=quit  ~ = estimated power  IO (last 10s): wait = %% of time"
+        " a task waited on disk, stall = %% of time every task did, ramwait = %% a task waited for RAM,"
+        " blocked = tasks stuck on IO now " % interval, curses.A_REVERSE)
 
 
 def main(scr, hosts, interval):
