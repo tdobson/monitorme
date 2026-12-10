@@ -1,10 +1,8 @@
 # monitorme
 
-A small terminal dashboard for keeping an eye on several Linux machines at once over SSH.
+A small terminal dashboard for keeping an eye on several Linux machines at once over SSH. For each host it shows CPU, RAM, swap, disk pressure, load, uptime, CPU temperature and the top processes by CPU and by memory, with a one-line verdict so you can see which box needs attention without reading every number.
 
-I used to run htop in a grid of SSH windows to watch a handful of boxes. That works, but it's a lot of screen for what I wanted to know: is each machine up, is it busy, is it out of RAM, is it stuck on disk, is it cooking itself, and what's to blame. monitorme puts that on one screen, one panel per host, refreshed every 5 seconds.
-
-It's a single Python file with no dependencies, and nothing gets installed on the machines you watch.
+I wrote it to replace a screen of tiled terminals each running htop over ssh. That worked, but with a dozen machines it was hard to tell at a glance which one was struggling, and why.
 
 ```
   web1   UP *  2s  HOT  CPU maxed                            backup1   UP ·  3s  disk-bound  RAM short  swapping
@@ -26,11 +24,11 @@ It's a single Python file with no dependencies, and nothing gets installed on th
      180M redis-server *:6379                                    64M sshd-session
 ```
 
-(Host and process names above are made up. The layout is real.)
+Host and process names here are made up; the layout is real. In colour, problems show up in yellow and red. Here `web1` is busy and running close to its thermal limit. `backup1` has idle CPUs but a high load, because almost everything on it is waiting for the disk.
 
 ## Install
 
-You need Python 3 with curses (any Linux or macOS Python has it) on the machine you run it from, and key-based SSH access to the hosts you want to watch.
+You need Python 3 on the machine you run it from (standard library only) and SSH key access to each host. The hosts need nothing installed beyond a normal Linux userland: `sh`, `cat`, `grep` and `ps`.
 
 ```sh
 git clone https://github.com/tdobson/monitorme.git
@@ -40,63 +38,68 @@ ln -s "$PWD/monitorme/monitorme" ~/.local/bin/monitorme
 ## Usage
 
 ```sh
-monitorme web1 db1 backup1     # any names ssh understands, including ~/.ssh/config aliases
-monitorme -i 10 web1 db1       # sample every 10 seconds instead of 5
-monitorme                      # watch the hosts listed in ~/.config/monitorme/hosts
+monitorme web1 db1 backup1        # host names as you'd pass them to ssh
+monitorme -i 10 web1 db1          # sample every 10 seconds instead of 5
+monitorme                         # use the hosts listed in ~/.config/monitorme/hosts
 ```
 
-The hosts file is just names separated by spaces or newlines. `#` starts a comment.
+The hosts file is just names separated by spaces or newlines, with `#` comments:
 
-Press `q` to quit. Panels lay themselves out to fit the terminal, and the process lists get shorter if it's not tall enough.
+```
+web1 db1
+backup1   # the slow one
+```
 
-## Reading a panel
+Press `q` to quit. Panels are laid out in a grid that fits the terminal, and the process lists shrink if there isn't room for all of them.
 
-**Header.** The host name, then a green `UP` badge whose `*` flips every time fresh data arrives, and how many seconds ago that was. If updates stop it turns into a yellow `STALE`. If the connection drops it shows a red `DOWN` with the SSH error, and it keeps retrying in the background.
+SSH runs in batch mode, so it never stops to ask for a password. Use keys or an ssh-agent, and anything in `~/.ssh/config` (users, ports, jump hosts) applies as normal. If a host name matches the machine you're on, it reads locally instead of going over SSH.
 
-After that comes the verdict: a short, worst-first list of whatever is wrong, or a green `ok`. With a dozen panels on screen this is the bit you actually read.
+## Reading the screen
+
+**Header.** `UP` with a marker that flips each time fresh data arrives, and how many seconds ago that was. It turns into `STALE` if updates stop, or `DOWN` with the ssh error if the connection drops. It reconnects on its own.
+
+**Verdict.** After the age, each header lists what's wrong with that host, worst first, or a green `ok`. With a dozen panels on screen this is the bit you actually read.
 
 | Verdict | Meaning |
 |---|---|
 | `HOT` / `warm` | CPU is within 10° / 20° of the temperature where it starts throttling |
-| `disk-bound` | everything that wanted to run was stuck waiting on disk at least 20% of the time |
-| `disk-slow` | something was waiting on disk at least 40% of the time |
-| `CPU maxed` | CPU at 90% or more |
-| `load N/core` | load average is at least 2 per core (not shown when the box is disk-bound, since that load is just tasks waiting on IO) |
-| `RAM full` / `RAM short` | 90% of memory in use, or something was waiting for memory at least 10% of the time |
-| `swapping` | more than 1 MB/s going in or out of swap |
+| `disk-bound` | every running task was stuck waiting on disk for at least 20% of the last 10s |
+| `disk-slow` | some task was waiting on disk for at least 40% of the last 10s |
+| `CPU maxed` | CPU use is 90% or more |
+| `load N/core` | load average is at least 2 per core (not shown when disk-bound, since then the load is just tasks waiting on IO) |
+| `RAM full` | 90% or more of RAM is in use |
+| `RAM short` | some task was waiting for memory for at least 10% of the last 10s |
+| `swapping` | more than 1 MB/s going to or from swap |
 
-**CPU, Mem, Swp.** Usage bars that go green, yellow, red as they fill. Memory counts what's actually in use, ignoring cache.
+**Bars.** CPU is across all cores. Mem is total RAM minus what the kernel reports as available, so cache it can drop doesn't count as used. Green under 60%, yellow under 85%, red above.
 
-**IO.** Whether the machine is waiting rather than working. These come from the kernel's pressure stall figures and cover the last 10 seconds:
+**IO line.** These come from the kernel's pressure stall information (`/proc/pressure`), averaged over the last 10 seconds:
 
-- `wait`: how much of that time at least one task was stuck waiting on disk
-- `stall`: how much of that time *every* task that wanted to run was stuck waiting on disk, so nothing useful happened
-- `swap`: how fast pages are moving to and from swap
-- `ramwait`: how much of that time at least one task was waiting for memory
-- `blocked`: how many tasks are stuck on IO right now
+- `wait`: share of time at least one task was waiting on disk. A little is normal.
+- `stall`: share of time every task that wanted to run was waiting on disk, so the machine got nothing done. This is the one to worry about.
+- `swap`: how fast pages are moving to and from swap.
+- `ramwait`: share of time at least one task was waiting for memory.
+- `blocked`: tasks stuck in uninterruptible IO right now.
 
-High load with low CPU and a red IO line almost always means a slow or overworked disk. On a spinning hard drive that can happen at only a few MB/s, because the limit is seeks, not throughput.
+High load with low CPU and a red IO line nearly always means a slow or overloaded disk, not a busy CPU.
 
-**Load, Up, Tasks.** Load average is coloured relative to the number of cores, so 8 on an 8-core box isn't alarming but 8 on a 2-core one is.
+**Temp.** The CPU package sensor, shown next to that chip's own throttle point, and coloured by the headroom between them. Different CPUs report temperature differently, so raw degrees aren't a fair comparison across machines. Older AMD chips report `Tctl`, a control value rather than a real temperature, and it is labelled as such. Virtual machines usually have no sensors.
 
-**Temp.** The CPU package temperature next to that chip's own throttle point, coloured by how much headroom is left. Raw degrees don't compare well across different CPUs. Most recent Intel chips throttle at 100°C, others lower (one of mine throttles at 93), and some don't report real degrees at all. So the headroom is what gets coloured. Older AMD chips report `Tctl`, a control value rather than a true temperature, and it's labelled that way. VMs usually have no sensors and say so.
-
-**Top processes.** The five biggest CPU users, then the five biggest memory users. CPU is per process, htop-style, where 100% is one full core. Memory sizes are coloured by their share of that host's RAM: green from 1%, yellow from 10%, red from 25%. Anything under 1% is dimmed. Command lines are trimmed to the part that identifies them, so `/home/me/dev/shop/node_modules/.bin/next start` becomes `next start` and a long path becomes `project/…/file.js`.
+**Processes.** The top five by CPU (100% means one full core, as in htop) and then the top five by resident memory. Memory sizes are coloured by their share of that host's RAM: green from 1%, yellow from 10%, red from 25%. Command lines are shortened so the part that identifies the process fits. Long paths become `project/…/file.js`, and `--key=value` options and inline JSON are dropped.
 
 ## How it works
 
-monitorme opens one SSH connection per host and keeps it open. On the far end a tiny `sh` loop wakes up every 5 seconds and prints the raw contents of a few `/proc` and `/sys` files, plus `ps` output for the current top processes. All the maths (CPU percentages, rates, verdicts) happens on your machine.
+For each host, monitorme opens one SSH connection and keeps it open. On the far end a short `sh` loop prints the raw contents of `/proc` (CPU counters, memory, load, per-process stats), the hwmon temperature sensors, the pressure files and the swap counters, then sleeps. All the maths happens locally. After each sample it sends back the IDs of the current top processes, and the next round includes their full command lines.
 
-So the watched hosts need nothing installed beyond a normal Linux userland (`sh`, `cat`, `grep`, `ps`), and each refresh costs them a handful of very short commands. That's less work than htop does at its default refresh rate. If a host name matches the machine you're on, it reads `/proc` directly without SSH.
+Each cycle costs the monitored host a few tiny `cat`, `grep` and `ps` calls, which is less work than running htop. There's no agent, daemon or package to install.
 
-SSH runs in batch mode, so it never stops to ask for a password. Use keys or an ssh-agent. If a host needs a password it just shows as `DOWN` with the error.
+## Caveats
 
-A few things to know:
-
-- The IO line needs pressure stall information, which arrived in Linux 4.20. Older kernels show `no PSI` there.
-- A process that only just appeared shows its short name (sometimes something unhelpful like `MainThread`) until the next refresh fills in its full command line.
-- It shows command lines just as `ps` would, so anything passed on a command line, secrets included, is visible on screen.
+- Linux only, on both ends. Pressure stall figures need kernel 4.20 or later; without them the IO line shows `no PSI`.
+- Command lines are shown as they appear in `ps`. If you pass secrets as command-line arguments, they will be on screen.
+- A brand-new short-lived process shows its short kernel name (for example `MainThread`) for one round, until its full command line arrives.
+- Memory is resident set size, so memory shared between processes is counted in each of them, as htop does.
 
 ## Licence
 
-GNU Affero General Public License v3.0 or later. See [LICENSE](LICENSE).
+[GNU Affero General Public License v3.0 or later](LICENSE).
