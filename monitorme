@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Tim Dobson
 """monitorme - tiny multi-host resource monitor over SSH.
 
-Usage: monitorme [-i SECONDS] [HOST ...]   (no hosts: the usual four)
+Usage: monitorme [-i SECONDS] [HOST ...]
+With no hosts it reads them from ~/.config/monitorme/hosts (whitespace or one per line, # comments).
 
 One persistent ssh session per host runs a small sh loop that dumps /proc
 every N seconds; all maths happens locally. Nothing to install remotely.
@@ -9,6 +12,7 @@ Keys: q quit.
 """
 import argparse
 import curses
+import os
 import socket
 import subprocess
 import threading
@@ -34,7 +38,7 @@ NOISE_FLAGS = {"--dangerously-skip-permissions", "--disable-wasm-trap-handler", 
 NOISE_OPTS = {"--plugin-dir"}  # noise flags that take a value
 # Path components after which the next one names the project, e.g. ~/dev/<project>/...
 PROJECT_DIRS = {"dev", "workspace", "workspaces", "projects", "repos", "data", "www", "srv"}
-DEFAULT_HOSTS = ["judithix", "tragicomix", "asterix", "geriatrix"]
+HOSTS_FILE = os.path.expanduser("~/.config/monitorme/hosts")
 # CPU package sensors in preference order. Their temp1_crit is the throttle
 # point (Intel TjMax, AMD HTC limit), so headroom to it compares fairly across
 # chips. k10temp/zenpower report Tctl, a control value rather than real degrees.
@@ -189,7 +193,7 @@ class Host:
 
 
 def short_path(a):
-    """/workspace/solfit-web/node_modules/x/y.js -> solfit-web/…/y.js; /usr/sbin/z -> z."""
+    """/workspace/myapp/node_modules/x/y.js -> myapp/…/y.js; /usr/sbin/z -> z."""
     parts = [p for p in a.split("/") if p]
     if not a.startswith("/") or len(parts) < 3:
         return a
@@ -420,10 +424,17 @@ def main(scr, hosts, interval):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Tiny multi-host resource monitor over SSH")
-    ap.add_argument("hosts", nargs="*", default=DEFAULT_HOSTS,
-                    help="ssh host names (default: %s)" % " ".join(DEFAULT_HOSTS))
+    ap.add_argument("hosts", nargs="*", help="ssh host names (default: those in %s)" % HOSTS_FILE)
     ap.add_argument("-i", "--interval", type=int, default=5, help="seconds between samples (default 5)")
     a = ap.parse_args()
+    if not a.hosts:
+        try:
+            with open(HOSTS_FILE) as f:
+                a.hosts = [w for line in f for w in line.split("#")[0].split()]
+        except OSError:
+            pass
+    if not a.hosts:
+        ap.error("no hosts given and none listed in %s" % HOSTS_FILE)
     hosts = [Host(h, a.interval) for h in a.hosts]
     for h in hosts:
         threading.Thread(target=h.run, daemon=True).start()
