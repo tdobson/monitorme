@@ -8,7 +8,7 @@ With no hosts it reads them from ~/.config/monitorme/hosts (whitespace or one pe
 
 One persistent ssh session per host runs a small sh loop that dumps /proc
 every N seconds; all maths happens locally. Nothing to install remotely.
-Keys: q quit.
+Keys: ? help, q quit.
 """
 import argparse
 import curses
@@ -545,22 +545,133 @@ def draw(scr, hosts, interval):
     for text, attr in segs:
         put(H - 1, fx, text, attr | curses.A_REVERSE | curses.A_BOLD)
         fx += len(text)
-    put(H - 1, fx, " monitorme  every %ss  q=quit  ~ = estimated power  IO (last 10s): wait = %% of time"
-        " a task waited on disk, stall = %% of time every task did, ramwait = %% a task waited for RAM,"
-        " blocked = tasks stuck on IO now " % interval, curses.A_REVERSE)
+    put(H - 1, fx, " monitorme  every %ss  ?=help  q=quit " % interval + " " * W, curses.A_REVERSE)
 
+
+HELP = """\
+monitorme: what's on screen
+
+PANEL HEADER
+  UP * / UP .     connected; the marker flips each time fresh data arrives
+  Ns              seconds since the last sample
+  STALE           no new data for a while (the host or link is struggling)
+  DOWN            ssh failed; the error is shown and it retries every 5s
+
+VERDICT (after the age, worst first, else a green "ok")
+  HOT / warm      CPU within 10 / 20 degrees of its throttle point
+  disk-bound      every running task waited on disk >= 20% of the last 10s
+  disk-slow       some task waited on disk >= 40% of the last 10s
+  CPU maxed       CPU use 90% or more
+  load N/core     load average >= 2 per core (hidden when disk-bound)
+  RAM full        90% or more of RAM in use
+  RAM short       some task waited for memory >= 10% of the last 10s
+  swapping        more than 1 MB/s to or from swap
+
+BARS
+  CPU             all cores together; "of N" is the core count
+  Mem             RAM in use, not counting cache the kernel can drop
+  Swp             swap in use
+  Colours         green under 60%, yellow under 85%, red above
+
+IO LINE (kernel pressure stall info, last 10s)
+  wait            % of time at least one task waited on disk (a little is normal)
+  stall           % of time every task waited on disk, so nothing got done
+  swap            pages moving to and from swap per second
+  ramwait         % of time at least one task waited for memory
+  blocked         tasks stuck in uninterruptible IO right now
+  High load + low CPU + red IO nearly always means a slow or overloaded disk.
+
+LOAD / TEMP
+  Load            1, 5 and 15 minute load averages; Up = uptime; Tasks = processes
+  Temp            CPU package sensor and how far below its throttle point it is.
+                  Compare hosts by that headroom, not raw degrees. AMD "Tctl" is a
+                  control value, not a real temperature.
+  ~46W            power draw. ~ = estimated (idle for the chassis type + CPU's rated
+                  power x CPU use + 5W per spinning disk). No ~ = measured (laptop
+                  on battery, ACPI power meter). VM = virtual, left out of totals.
+
+PROCESSES
+  Top 5 by CPU    100% = one full core, as in htop; dim when under 1%
+  Top 5 by RAM    resident memory; green >= 1%, yellow >= 10%, red >= 25% of the
+                  host's RAM. Init (PID 1) is left out.
+
+FOOTER
+  N/M up          hosts up out of hosts listed
+  CPU % of cores  use across every host, weighted by core count
+  RAM             total in use across every host
+  Power           total watts, kWh per day, and the 30-day cost at {price}/kWh
+                  (change with -p 0.245 or MONITORME_PRICE)
+
+KEYS
+  ?               this help            up/down/PgUp/PgDn  scroll it
+  Esc / c         close help           q                  quit
+"""
+
+
+def draw_help(scr, top):
+    """Centred box over the panels; returns the clamped scroll offset."""
+    H, W = scr.getmaxyx()
+    rate = "%gp" % round(PRICE * 100, 2) if PRICE < 1 else "£%g" % PRICE
+    lines = HELP.format(price=rate).splitlines()
+    bw = min(W - 2, max(len(l) for l in lines) + 4)
+    bh = min(H - 2, len(lines) + 2)
+    view = bh - 2
+    top = max(0, min(top, len(lines) - view))
+    y0, x0 = (H - bh) // 2, (W - bw) // 2
+    C = curses.color_pair(4)
+    for i in range(bh):
+        try:
+            scr.addnstr(y0 + i, x0, " " * bw, bw)
+        except curses.error:
+            pass
+    try:
+        win = scr.derwin(bh, bw, y0, x0)
+        win.attrset(C)
+        win.box()
+        win.attrset(0)
+        title = " help  Esc or c to close "
+        win.addnstr(0, 2, title, bw - 4, C | curses.A_BOLD)
+        if len(lines) > view:
+            more = " %d-%d of %d, up/down to scroll " % (top + 1, top + view, len(lines))
+            win.addnstr(bh - 1, max(2, bw - len(more) - 2), more, bw - 4, C)
+        for i, l in enumerate(lines[top:top + view]):
+            heading = l and not l.startswith(" ")
+            win.addnstr(i + 1, 2, l, bw - 4, (C | curses.A_BOLD) if heading else 0)
+    except curses.error:
+        pass
+    return top
 
 def main(scr, hosts, interval):
     curses.curs_set(0)
     curses.use_default_colors()
     for i, c in enumerate((curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_RED, curses.COLOR_CYAN), 1):
         curses.init_pair(i, c, -1)
+    scr.keypad(True)
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(25)  # otherwise Esc takes a full second to register
     scr.timeout(1000)
+    help_top = None  # scroll offset while the help overlay is open
     while True:
         draw(scr, hosts, interval)
+        if help_top is not None:
+            help_top = draw_help(scr, help_top)
         scr.refresh()
-        if scr.getch() in (ord("q"), ord("Q"), 27):
+        k = scr.getch()
+        if k in (ord("q"), ord("Q")):
             return
+        if help_top is None:
+            if k == ord("?"):
+                help_top = 0
+        elif k in (27, ord("c"), ord("C"), ord("?")):
+            help_top = None
+        elif k in (curses.KEY_DOWN, ord("j")):
+            help_top += 1
+        elif k in (curses.KEY_UP, ord("k")):
+            help_top -= 1
+        elif k in (curses.KEY_NPAGE, ord(" ")):
+            help_top += 10
+        elif k == curses.KEY_PPAGE:
+            help_top -= 10
 
 
 if __name__ == "__main__":

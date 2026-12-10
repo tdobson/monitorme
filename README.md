@@ -55,7 +55,7 @@ backup1   # the slow one
 
 The footer adds the fleet up: how many hosts are up, CPU use across all of them (weighted by core count, so a 12-core box counts for more than a 2-core one), total RAM in use and total power.
 
-Press `q` to quit. Panels are laid out in a grid that fits the terminal, and the process lists shrink if there isn't room for all of them.
+Press `?` for a help overlay that explains everything on screen (Esc or `c` closes it, arrow keys scroll it), and `q` to quit. Panels are laid out in a grid that fits the terminal, and the process lists shrink if there isn't room for all of them.
 
 SSH runs in batch mode, so it never stops to ask for a password. Use keys or an ssh-agent, and anything in `~/.ssh/config` (users, ports, jump hosts) applies as normal. If a host name matches the machine you're on, it reads locally instead of going over SSH.
 
