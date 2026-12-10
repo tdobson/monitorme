@@ -34,6 +34,7 @@ REMOTE = (
     " echo @@I; for f in io memory; do while read l; do echo $f $l; done < /proc/pressure/$f; done 2>/dev/null;"
     " grep ^pswp /proc/vmstat; grep ^procs_blocked /proc/stat;"
     " echo @@W; c=-; read c < /sys/class/dmi/id/chassis_type 2>/dev/null; echo chassis $c;"
+    " echo dmi $(cat /sys/class/dmi/id/sys_vendor /sys/class/dmi/id/product_name 2>/dev/null);"
     " grep -m1 ^model.name /proc/cpuinfo; grep -m1 -o -w hypervisor /proc/cpuinfo;"
     " echo board $(cat /proc/device-tree/model 2>/dev/null);"
     " for d in /sys/block/sd*; do r=- z=-; read r < $d/queue/rotational; read z < $d/size; echo disk $r $z; done 2>/dev/null;"
@@ -41,7 +42,8 @@ REMOTE = (
     " read c < $d/current_now; read v < $d/voltage_now; read s < $d/status; echo ps $t $p $c $v $s; done 2>/dev/null;"
     " for d in /sys/class/hwmon/hwmon*; do n=- p=-; read n < $d/name || read n < $d/device/name;"
     " read p < $d/power1_average || read p < $d/power1_input || read p < $d/device/power1_average;"
-    " [ $p = - ] || echo pw $n $p; done 2>/dev/null;"
+    " k=-; read k < $d/power1_crit; [ $p = - ] || echo pw $n $p $k;"
+    " [ $n = rpi_volt ] && read a < $d/in0_lcrit_alarm && echo uv $a; done 2>/dev/null;"
     " for f in /sys/class/powercap/intel-rapl:?/energy_uj; do read e < $f && echo rapl $f $e; done 2>/dev/null;"
     " echo @@E; sleep {interval}; done"
 )
@@ -61,7 +63,7 @@ TCTL_SENSORS = ("k10temp", "zenpower")
 # meter, RAPL or AMD CPU sensors, GPU sensors), otherwise a rough estimate:
 # idle watts for the chassis type + the CPU's rated power x CPU use + 5W per HDD.
 WALL_POWER = ("power_meter",)  # whole machine; acpi_power_meter keeps name/power1_average under device/
-CPU_POWER = ("fam15h_power", "zenpower")
+CPU_POWER = ("zenpower",)
 GPU_POWER = ("amdgpu", "nouveau", "radeon")
 LAPTOP, MINI, SERVER = {8, 9, 10, 14, 31, 32}, {35, 36}, {17, 23, 25, 28}
 # Rated CPU power by model-number suffix, first prefix match wins (i7-8850H -> H).
@@ -70,6 +72,9 @@ SUFFIX_TDP = (("HX", 55), ("H", 45), ("U", 15), ("Y", 7), ("QM", 45), ("MQ", 45)
 FAMILY_TDP = (("EPYC", 180), ("THREADRIPPER", 280), ("XEON", 95), ("NEO", 25), ("ATOM", 10),
               ("CELERON", 15), ("PENTIUM", 15), ("ATHLON", 35))
 HDD_WATTS = 5
+# DMI vendor/product words that mean a virtual machine (ARM guests have no "hypervisor" cpu flag).
+VM_DMI = ("QEMU", "KVM", "XEN", "HVM DOMU", "AMAZON EC2", "VMWARE", "VIRTUALBOX", "VIRTUAL MACHINE",
+          "GOOGLE COMPUTE", "OPENSTACK", "BOCHS", "DIGITALOCEAN", "HETZNER", "STANDARD PC")
 # Raspberry Pi (idle W, extra W flat out) by generation, from the device-tree board name.
 # "Raspberry Pi Model B Rev 2" is a Pi 1; "Pi 400" counts as a Pi 4.
 PI_POWER = {1: (1.7, 0.6), 2: (1.3, 1.5), 3: (1.9, 3.0), 4: (2.7, 4.0), 5: (3.0, 6.0),
@@ -91,6 +96,7 @@ class Host:
         self._prev_procs = {}
         self._prev_swap = None  # (pages swapped in+out, time)
         self._prev_rapl = None  # ({counter path: microjoules}, time)
+        self.undervolt = False  # Raspberry Pi supply has dipped below spec
         self.proc = None
 
     def command(self):
@@ -222,12 +228,13 @@ class Host:
 
         self.data = dict(cpu=cpu_pct, ncpu=ncpu, mem=(mt - ma, mt), swap=(st - sf, st),
                          load=la[:3], tasks=len(procs), uptime=up, top=top, ram=ram, temp=temp,
-                         psi=psi, dstate=dstate, swap_rate=swap_rate, power=power)
+                         psi=psi, dstate=dstate, swap_rate=swap_rate, power=power, undervolt=self.undervolt)
         self.last, self.beat, self.status, self.error = now, self.beat + 1, "up", ""
 
     def power(self, lines, cpu_pct, now):
         """(watts or None, how): how is battery | meter | est | vm."""
         model, board, chassis, vm, hdd, bat, wall, cpu_w, gpu_w, rapl = "", "", None, False, 0, 0.0, 0.0, None, 0.0, {}
+        tdp_hint, undervolt = None, False
         for l in lines:
             f = l.split()
             if not f:
@@ -247,9 +254,16 @@ class Host:
                     bat += int(f[2]) / 1e6
                 elif f[3].isdigit() and f[4].isdigit():
                     bat += int(f[3]) * int(f[4]) / 1e12
-            elif f[0] == "pw" and len(f) == 3 and f[2].isdigit():
+            elif f[0] == "dmi":
+                vm = vm or any(k in l.upper() for k in VM_DMI)
+            elif f[0] == "uv" and len(f) == 2:
+                undervolt = f[1] == "1"
+            elif f[0] == "pw" and len(f) in (3, 4) and f[2].isdigit():
                 w = int(f[2]) / 1e6
-                if f[1].startswith(WALL_POWER):
+                if f[1] == "fam15h_power":  # its live reading is nonsense on some APUs, but its limit is the real TDP
+                    if len(f) == 4 and f[3].isdigit() and int(f[3]) > 0:
+                        tdp_hint = int(f[3]) / 1e6
+                elif f[1].startswith(WALL_POWER):
                     wall += w
                 elif f[1] in CPU_POWER:
                     cpu_w = (cpu_w or 0) + w
@@ -263,6 +277,7 @@ class Host:
                 ds = [rapl[k] - prev[0][k] for k in rapl if k in prev[0] and rapl[k] >= prev[0][k]]
                 if ds:
                     cpu_w = sum(ds) / 1e6 / (now - prev[1])
+        self.undervolt = undervolt
         if vm:
             return None, "vm"
         if bat:
@@ -270,6 +285,7 @@ class Host:
         if wall:
             return wall, "meter"
         idle, tdp = guess_power(model, chassis, board)
+        tdp = tdp_hint or tdp
         if cpu_w is None:
             if cpu_pct is None:
                 return None, "est"
@@ -398,6 +414,8 @@ def draw(scr, hosts, interval):
     def verdict(d):
         """Short worst-first list of what is wrong with a host, for scanning many panels."""
         out, psi, nc = [], d["psi"], d["ncpu"]
+        if d.get("undervolt"):
+            out.append(("undervolt", R))
         if d["temp"] and d["temp"][1]:
             room = d["temp"][1] - d["temp"][0]
             if room < 20:
@@ -579,6 +597,7 @@ VERDICT (after the age, worst first, else a green "ok")
   RAM full        90% or more of RAM in use
   RAM short       some task waited for memory >= 10% of the last 10s
   swapping        more than 1 MB/s to or from swap
+  undervolt       Raspberry Pi's power supply is sagging below spec (get a better one)
 
 BARS
   CPU             all cores together; "of N" is the core count
