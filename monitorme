@@ -364,17 +364,18 @@ def draw(scr, hosts, interval):
             return G if v < warn else Y if v < bad else R
         psi, segs = d["psi"], []
         if ("io", "some") in psi:
-            segs.append(("some %.0f%%" % psi[("io", "some")], lv(psi[("io", "some")], 10, 40)))
-            segs.append(("full %.0f%%" % psi.get(("io", "full"), 0), lv(psi.get(("io", "full"), 0), 5, 20)))
+            # wait: some task waited on disk; stall: every task did, so the box got nothing done
+            segs.append(("wait %.0f%%" % psi[("io", "some")], lv(psi[("io", "some")], 10, 40)))
+            segs.append(("stall %.0f%%" % psi.get(("io", "full"), 0), lv(psi.get(("io", "full"), 0), 5, 20)))
         else:
             segs.append(("no PSI", curses.A_DIM))
         ds = d["dstate"]
-        segs.append(("D %d" % ds, G if ds <= 1 else Y if ds <= d["ncpu"] else R))
         if d["swap_rate"] is not None:
             r = d["swap_rate"]
             segs.append(("swap %s/s" % human(r), lv(r / 1048576.0, 1, 10)))
         if ("memory", "some") in psi:
             segs.append(("ramwait %.0f%%" % psi[("memory", "some")], lv(psi[("memory", "some")], 10, 40)))
+        segs.append(("blocked %d" % ds, G if ds <= 1 else Y if ds <= d["ncpu"] else R))
         put(y + 3, x, "IO", curses.A_BOLD)
         cx = x + 5
         for text, attr in segs:  # most important first; drop what won't fit the panel
@@ -382,7 +383,7 @@ def draw(scr, hosts, interval):
                 break
             put(y + 3, cx, text, attr | curses.A_BOLD)
             cx += len(text) + 2
-        # Top CPU then top RAM processes; RAM sizes are cyan to tell the lists apart.
+        # Top CPU then top RAM processes. RAM is coloured by share of the host's RAM.
         n = max(0, min(TOP_N, (PH - 8 - (y - y0 - 1)) // 2))
         ly = y + 6
         for k, rows_ in enumerate((d["top"], d["ram"])):
@@ -391,14 +392,17 @@ def draw(scr, hosts, interval):
                     quiet = pct_or_rss < 1
                     put(ly, x + 1, "%6.1f%%" % pct_or_rss, curses.A_DIM if quiet else level(pct_or_rss))
                 else:
-                    quiet = mt and pct_or_rss < 0.01 * mt
-                    put(ly, x + 1, "%7s" % human(pct_or_rss), C | (curses.A_DIM if quiet else curses.A_BOLD))
-                put(ly, x + 9, ("%7s %s" % (pid, cmd))[: pw - 11], curses.A_DIM if quiet else dim)
+                    share = 100.0 * pct_or_rss / mt if mt else 0
+                    quiet = share < 1
+                    attr = R if share >= 25 else Y if share >= 10 else G
+                    put(ly, x + 1, "%7s" % human(pct_or_rss), curses.A_DIM if quiet else attr | curses.A_BOLD)
+                put(ly, x + 9, cmd[: pw - 11], curses.A_DIM if quiet else dim)
                 ly += 1
             ly += n - len(rows_[:n])  # keep the RAM list aligned across panels
 
-    put(H - 1, 0, " monitorme  every %ss  q=quit  IO: some/full = %% of last 10s some/all tasks waited on disk,"
-        " D = procs stuck waiting, ramwait = waiting for memory " % interval, curses.A_REVERSE)
+    put(H - 1, 0, " monitorme  every %ss  q=quit  IO (last 10s): wait = %% of time a task waited on disk,"
+        " stall = %% of time every task did, ramwait = %% a task waited for RAM, blocked = tasks stuck on IO now "
+        % interval, curses.A_REVERSE)
 
 
 def main(scr, hosts, interval):
