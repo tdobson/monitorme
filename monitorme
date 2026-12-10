@@ -345,20 +345,20 @@ def draw(scr, hosts, interval):
         bar(y + 2, x, "Swp", 100.0 * su / st if st else 0, "%s/%s" % (human(su), human(st)) if st else "none")
         l1 = float(d["load"][0])
         load = " ".join(d["load"])
-        put(y + 3, x, "Load", curses.A_BOLD)
-        put(y + 3, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
-        put(y + 3, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
-        put(y + 4, x, "Temp", curses.A_BOLD)
+        put(y + 4, x, "Load", curses.A_BOLD)
+        put(y + 4, x + 5, load, level(100.0 * l1 / d["ncpu"]) | curses.A_BOLD)
+        put(y + 4, x + 7 + len(load), "Up %s  Tasks %d" % (fmt_uptime(d["uptime"]), d["tasks"]), dim)
+        put(y + 5, x, "Temp", curses.A_BOLD)
         if d["temp"]:
             t, lim, name = d["temp"]
             s = ("CPU Tctl %.0f" if name in TCTL_SENSORS else "CPU %.0f°C") % t
             if name == "acpitz":
                 s = "ACPI %.0f°C" % t
-            put(y + 4, x + 5, s, heat(t, lim) | curses.A_BOLD)
+            put(y + 5, x + 5, s, heat(t, lim) | curses.A_BOLD)
             if lim:
-                put(y + 4, x + 7 + len(s), "%.0f° below throttle (%.0f)" % (lim - t, lim), heat(t, lim))
+                put(y + 5, x + 7 + len(s), "%.0f° below throttle (%.0f)" % (lim - t, lim), heat(t, lim))
         else:
-            put(y + 4, x + 5, "no sensors", curses.A_DIM)
+            put(y + 5, x + 5, "no sensors", curses.A_DIM)
         # IO line: is the box waiting on disk (or swapping) rather than busy?
         def lv(v, warn, bad):
             return G if v < warn else Y if v < bad else R
@@ -375,12 +375,12 @@ def draw(scr, hosts, interval):
             segs.append(("swap %s/s" % human(r), lv(r / 1048576.0, 1, 10)))
         if ("memory", "some") in psi:
             segs.append(("ramwait %.0f%%" % psi[("memory", "some")], lv(psi[("memory", "some")], 10, 40)))
-        put(y + 5, x, "IO", curses.A_BOLD)
+        put(y + 3, x, "IO", curses.A_BOLD)
         cx = x + 5
         for text, attr in segs:  # most important first; drop what won't fit the panel
             if cx + len(text) > x + pw - 2:
                 break
-            put(y + 5, cx, text, attr | curses.A_BOLD)
+            put(y + 3, cx, text, attr | curses.A_BOLD)
             cx += len(text) + 2
         # Top lists, each under a small heading when there is room for one.
         avail = PH - 8 - (y - y0 - 1)
